@@ -1,7 +1,7 @@
 use std::time::Duration;
 
 /// Costs of processing an ordered update transaction, before snapshot publication.
-/// Visits count once per mutation per existing node on its search path, including
+/// Visits count node loads during mutation search and boundary repair, including
 /// repeated visits and no-ops. They are not counts of distinct objects or physical
 /// reads (the repository may cache reads). Finalization reads are excluded.
 #[derive(Debug, Clone, Default)]
@@ -13,7 +13,7 @@ pub struct TransactionStats {
     /// Complete temporary page replacements.
     pub leaf_writes: u64,
     pub branch_writes: u64,
-    /// Additional nodes produced by local shaping, excluding new root levels.
+    /// Net additional nodes produced by boundary repair, excluding new root levels.
     pub leaf_splits: u64,
     pub branch_splits: u64,
     pub root_collapses: u64,
@@ -24,8 +24,9 @@ pub struct TransactionStats {
     pub staged_bytes: u64,
     pub input_bytes: u64,
     /// Peak input spool plus live encoded working-node payload bytes.
-    /// Excludes decoded retained nodes, database pages/cache, filesystem overhead, repository objects, and
-    /// the publication staging directory. Measured incrementally, without scans.
+    /// Excludes repair-reference spools, decoded retained nodes, database pages/cache,
+    /// filesystem overhead, repository objects, and the publication staging directory.
+    /// Measured incrementally, without scans.
     pub peak_scratch_bytes: u64,
     /// Cumulative encoded page bytes sent to the KV store, counting repeated versions.
     /// This is logical payload accounting, not physical disk I/O.

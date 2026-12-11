@@ -97,8 +97,52 @@ pub(crate) fn build_parents(
     Ok(output)
 }
 
-// Hold one complete group to absorb a final undersized group. The two-child
-// minimum for branches guarantees progress even with a one-byte target.
+// Bulk construction and incremental boundary repair must use the same chunker,
+// including the final short branch's merge into its predecessor.
+pub(crate) struct Shaping<T> {
+    options: BuildOptions,
+    minimum: usize,
+    shaper: ProbShaper,
+    size: usize,
+    group: Vec<T>,
+    pending: Vec<T>,
+}
+impl<T> Shaping<T> {
+    pub(crate) fn new(options: BuildOptions, minimum: usize) -> Self {
+        Self {
+            options,
+            minimum,
+            shaper: ProbShaper::new(options.target_bytes, options.stddev_bytes),
+            size: 0,
+            group: vec![],
+            pending: vec![],
+        }
+    }
+    pub(crate) fn push(&mut self, item: T, bytes: &[u8]) -> Option<Vec<T>> {
+        self.size = self.size.saturating_add(bytes.len());
+        let split =
+            self.shaper.is_complete(bytes) || self.size >= self.options.target_bytes.saturating_mul(4);
+        self.group.push(item);
+        if !split || self.group.len() < self.minimum {
+            return None;
+        }
+        self.size = 0;
+        self.shaper = ProbShaper::new(self.options.target_bytes, self.options.stddev_bytes);
+        let group = std::mem::take(&mut self.group);
+        let output = if self.minimum == 1 { group } else { std::mem::replace(&mut self.pending, group) };
+        (!output.is_empty()).then_some(output)
+    }
+    pub(crate) fn at_boundary(&self) -> bool {
+        self.group.is_empty()
+    }
+    pub(crate) fn finish(mut self) -> impl Iterator<Item = Vec<T>> {
+        if self.group.len() < self.minimum {
+            self.pending.append(&mut self.group);
+        }
+        [self.pending, self.group].into_iter().filter(|group| !group.is_empty())
+    }
+}
+
 pub(crate) fn shape<T>(
     items: impl IntoIterator<Item = Result<T>>,
     options: BuildOptions,
@@ -106,39 +150,16 @@ pub(crate) fn shape<T>(
     bytes: impl Fn(&T) -> Result<Vec<u8>>,
     mut emit: impl FnMut(Vec<T>) -> Result<()>,
 ) -> Result<()> {
-    let mut group = vec![];
-    let mut pending = vec![];
-    let mut size = 0usize;
-    let mut shaper = ProbShaper::new(options.target_bytes, options.stddev_bytes);
+    let mut shaping = Shaping::new(options, minimum);
     for item in items {
         let item = item?;
         let bytes = bytes(&item)?;
-        size = size.saturating_add(bytes.len());
-        let split = shaper.is_complete(&bytes) || size >= options.target_bytes.saturating_mul(4);
-        group.push(item);
-        if split && group.len() >= minimum {
-            if minimum == 1 {
-                emit(std::mem::take(&mut group))?;
-            } else {
-                if !pending.is_empty() {
-                    emit(std::mem::take(&mut pending))?;
-                }
-                pending = std::mem::take(&mut group);
-            }
-            size = 0;
-            shaper = ProbShaper::new(options.target_bytes, options.stddev_bytes);
+        if let Some(group) = shaping.push(item, &bytes) {
+            emit(group)?;
         }
     }
-    if group.len() < minimum {
-        pending.extend(group);
-    } else if !group.is_empty() {
-        if !pending.is_empty() {
-            emit(std::mem::take(&mut pending))?;
-        }
-        pending = group;
-    }
-    if !pending.is_empty() {
-        emit(pending)?;
+    for group in shaping.finish() {
+        emit(group)?;
     }
     Ok(())
 }

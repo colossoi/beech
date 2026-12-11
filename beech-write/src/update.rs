@@ -1,4 +1,4 @@
-use crate::tree::shape;
+use crate::tree::{shape, Shaping};
 use crate::{
     batch_from_rows,
     transaction::{read_frame, records, write_frame, RowRecord},
@@ -12,10 +12,11 @@ use beech_core::{
     query::RowCursor,
     BeechError, Id, InternalNode, Key, KeyOrdering, NodeRef, NodeSource, Result, Row, Scalar, Table,
 };
-use beech_disk::{ExternalSort, PageStore, SortLimits, Workspace};
+use beech_disk::{ExternalSort, PageStore, SortLimits, Spool, Workspace};
 use std::{
     cmp::Ordering,
     io::{self, BufRead, Write},
+    sync::Arc,
 };
 
 #[derive(Debug, Clone)]
@@ -287,12 +288,18 @@ pub struct WorkingTable {
     tree: WorkingTree<std::sync::Arc<dyn NodeSource>>,
     root: Option<Reference>,
     max_row_id: i64,
+    revision: u64,
 }
 
 /// Cursor state for an ordered scan of a [`WorkingTable`].
+/// After an edit, resume in the current tree strictly after the last returned key.
+/// Changes ahead of that key are visible; an exhausted scan stays exhausted.
 pub struct WorkingScan {
     pending: Vec<Reference>,
     rows: std::vec::IntoIter<Row>,
+    last_key: Option<Key>,
+    revision: u64,
+    exhausted: bool,
 }
 
 impl WorkingTable {
@@ -316,6 +323,7 @@ impl WorkingTable {
         Ok(Self {
             tree: WorkingTree {
                 pages: WorkingNode::pages_with_budget(&workspace, budget)?,
+                workspace,
                 table,
                 source,
                 options,
@@ -324,6 +332,7 @@ impl WorkingTable {
             },
             root,
             max_row_id,
+            revision: 0,
         })
     }
 
@@ -340,17 +349,16 @@ impl WorkingTable {
     }
 
     pub fn apply(&mut self, change: Change) -> Result<()> {
+        let revision = self
+            .revision
+            .checked_add(1)
+            .ok_or_else(|| BeechError::Query("working table revision overflow".into()))?;
         self.tree.stats.operations += 1;
         if let Change::Insert { row_id, .. } | Change::Update { row_id, .. } = &change {
             self.max_row_id = self.max_row_id.max(*row_id);
         }
-        let (mut level, changed) = self.tree.edit(self.root.as_ref(), change, true)?;
-        if changed {
-            while level.len() > 1 {
-                level = self.tree.branches(level, None)?;
-            }
-            self.root = level.pop();
-        }
+        self.root = self.tree.edit(self.root.as_ref(), change)?;
+        self.revision = revision;
         Ok(())
     }
 
@@ -358,15 +366,45 @@ impl WorkingTable {
         WorkingScan {
             pending: self.root.clone().into_iter().collect(),
             rows: Vec::new().into_iter(),
+            last_key: None,
+            revision: self.revision,
+            exhausted: false,
         }
     }
 
     pub fn next_row(&mut self, scan: &mut WorkingScan) -> Result<Option<Row>> {
+        if scan.exhausted {
+            return Ok(None);
+        }
+        if scan.revision != self.revision {
+            scan.pending.clear();
+            scan.rows = Vec::new().into_iter();
+            if let Some(root) = &self.root {
+                if let Some(key) = &scan.last_key {
+                    let cursor = self.tree.cursor(root, key)?;
+                    for frame in cursor.ancestors {
+                        scan.pending.extend(frame.children[frame.index + 1..].iter().rev().cloned());
+                    }
+                    scan.pending.push(cursor.reference);
+                } else {
+                    scan.pending.push(root.clone());
+                }
+            }
+            scan.revision = self.revision;
+        }
         loop {
             if let Some(row) = scan.rows.next() {
+                let key = self.tree.table.schema().key_from_row(&row)?;
+                if let Some(previous) = &scan.last_key {
+                    if key.compare_key(previous)? != Ordering::Greater {
+                        continue;
+                    }
+                }
+                scan.last_key = Some(key);
                 return Ok(Some(row));
             }
             let Some(reference) = scan.pending.pop() else {
+                scan.exhausted = true;
                 return Ok(None);
             };
             if reference.height == 0 {
@@ -410,6 +448,7 @@ impl WorkingTable {
 pub(crate) fn apply_ordered(
     changes: impl Iterator<Item = io::Result<Change>>,
     pages: PageStore<WorkingNode>,
+    workspace: Workspace,
     table: &Table,
     input_bytes: u64,
     source: &impl NodeSource,
@@ -420,6 +459,7 @@ pub(crate) fn apply_ordered(
 
     let mut tree = WorkingTree {
         pages,
+        workspace,
         table: table.clone(),
         source: BorrowedSource(source),
         options,
@@ -433,13 +473,7 @@ pub(crate) fn apply_ordered(
     let mut root = table.root().map(Reference::stored);
     for change in changes {
         tree.stats.operations += 1;
-        let (mut level, changed) = tree.edit(root.as_ref(), change?, true)?;
-        if changed {
-            while level.len() > 1 {
-                level = tree.branches(level, None)?;
-            }
-            root = level.pop();
-        }
+        root = tree.edit(root.as_ref(), change?)?;
     }
     let root = root.as_ref().map(|r| tree.finalize(r, sink)).transpose()?;
     let pages = tree.pages.stats();
@@ -475,12 +509,88 @@ impl NodeSource for BorrowedSource<'_> {
 
 struct WorkingTree<S> {
     pages: PageStore<WorkingNode>,
+    workspace: Workspace,
     table: Table,
     source: S,
     options: BuildOptions,
     next_id: u64,
     stats: TransactionStats,
 }
+
+// A cursor over nodes at one height, including neighbors across parent boundaries.
+#[derive(Clone)]
+struct CursorFrame {
+    reference: Reference,
+    children: Arc<[Reference]>,
+    index: usize,
+}
+struct LevelCursor {
+    reference: Reference,
+    children: Option<Arc<[Reference]>>,
+    ancestors: Vec<CursorFrame>,
+}
+impl LevelCursor {
+    fn parent(&self) -> Option<Self> {
+        let mut ancestors = self.ancestors.clone();
+        let frame = ancestors.pop()?;
+        Some(Self {
+            reference: frame.reference,
+            children: Some(frame.children),
+            ancestors,
+        })
+    }
+}
+
+// Keep single replacements free of spool I/O. A second replacement switches to disk,
+// so repairing an arbitrarily long suffix does not retain all its references.
+enum Replacements {
+    Single(Option<Reference>),
+    Spilled(Spool),
+}
+impl Replacements {
+    fn new() -> Self {
+        Self::Single(None)
+    }
+    fn single(&self) -> Option<&Reference> {
+        match self {
+            Self::Single(reference) => reference.as_ref(),
+            Self::Spilled(_) => None,
+        }
+    }
+    fn len(&self) -> u64 {
+        match self {
+            Self::Single(reference) => u64::from(reference.is_some()),
+            Self::Spilled(spool) => spool.len(),
+        }
+    }
+    fn push(&mut self, reference: Reference, workspace: &Workspace) -> io::Result<()> {
+        match self {
+            Self::Single(None) => *self = Self::Single(Some(reference)),
+            Self::Single(Some(first)) => {
+                let mut spool = Spool::new(workspace)?;
+                spool.append(|out| first.write(out))?;
+                spool.append(|out| reference.write(out))?;
+                *self = Self::Spilled(spool);
+            }
+            Self::Spilled(spool) => spool.append(|out| reference.write(out))?,
+        }
+        Ok(())
+    }
+    fn iter(&mut self) -> io::Result<Box<dyn Iterator<Item = io::Result<Reference>> + '_>> {
+        Ok(match self {
+            Self::Single(reference) => Box::new(reference.clone().into_iter().map(Ok)),
+            Self::Spilled(spool) => Box::new(records(spool.reader()?, Reference::read)),
+        })
+    }
+}
+
+// Inclusive range of old nodes replaced by a sequence of newly shaped nodes.
+struct Splice {
+    first: Key,
+    last: Key,
+    nodes: Replacements,
+}
+
 impl<S: NodeSource> WorkingTree<S> {
     fn remove(&mut self, reference: &Reference) -> Result<()> {
         if let Location::Working(id) = reference.location {
@@ -554,59 +664,63 @@ impl<S: NodeSource> WorkingTree<S> {
             })?),
         }
     }
-    fn edit(
-        &mut self,
-        reference: Option<&Reference>,
-        change: Change,
-        is_root: bool,
-    ) -> Result<(Vec<Reference>, bool)> {
-        if reference.is_none_or(|r| r.height == 0) {
-            return self.edit_leaf(reference, change);
-        }
-        let reference = reference.unwrap();
-        self.stats.branch_visits += 1;
-        let mut children = self.children(reference)?;
-        let mut index = children.len() - 1;
-        for (i, child) in children.iter().enumerate() {
-            if child.key.compare_key(change.key())? != Ordering::Less {
-                index = i;
-                break;
-            }
-        }
-        let (replacement, changed) = self.edit(Some(&children[index]), change, false)?;
-        if !changed {
-            return Ok((vec![reference.clone()], false));
-        }
-        children.splice(index..=index, replacement);
-        // The updated root's children are already in memory. Only read another
-        // node when a real collapse promotes it and may expose another singleton.
-        if is_root && children.len() == 1 {
-            self.remove(reference)?;
-            self.stats.root_collapses += 1;
-            let mut root = children.pop().unwrap();
-            while root.height > 0 {
-                let mut children = self.children(&root)?;
-                if children.len() != 1 {
+    fn cursor(&mut self, root: &Reference, key: &Key) -> Result<LevelCursor> {
+        let mut cursor = LevelCursor {
+            reference: root.clone(),
+            children: None,
+            ancestors: vec![],
+        };
+        while cursor.reference.height > 0 {
+            self.stats.branch_visits += 1;
+            let children: Arc<[Reference]> = self.children(&cursor.reference)?.into();
+            let mut index = children.len() - 1;
+            for (i, child) in children.iter().enumerate() {
+                if child.key.compare_key(key)? != Ordering::Less {
+                    index = i;
                     break;
                 }
-                self.remove(&root)?;
-                self.stats.root_collapses += 1;
-                root = children.pop().unwrap();
             }
-            return Ok((vec![root], true));
+            let reference = std::mem::replace(&mut cursor.reference, children[index].clone());
+            cursor.ancestors.push(CursorFrame {
+                reference,
+                children,
+                index,
+            });
         }
-        if children.is_empty() {
-            self.remove(reference)?;
-        }
-        let output = self.branches(children, Self::reuse(Some(reference)))?;
-        self.stats.branch_splits += output.len().saturating_sub(1) as u64;
-        Ok((output, true))
+        Ok(cursor)
     }
-    fn edit_leaf(
-        &mut self,
-        reference: Option<&Reference>,
-        change: Change,
-    ) -> Result<(Vec<Reference>, bool)> {
+    fn move_cursor(&mut self, cursor: &mut LevelCursor, forward: bool) -> Result<bool> {
+        let Some(depth) = cursor.ancestors.iter().rposition(|frame| {
+            if forward {
+                frame.index + 1 < frame.children.len()
+            } else {
+                frame.index > 0
+            }
+        }) else {
+            return Ok(false);
+        };
+        let height = cursor.reference.height;
+        cursor.ancestors.truncate(depth + 1);
+        let frame = &mut cursor.ancestors[depth];
+        frame.index = if forward { frame.index + 1 } else { frame.index - 1 };
+        cursor.reference = frame.children[frame.index].clone();
+        cursor.children = None;
+        while cursor.reference.height > height {
+            self.stats.branch_visits += 1;
+            let children: Arc<[Reference]> = self.children(&cursor.reference)?.into();
+            let index = if forward { 0 } else { children.len() - 1 };
+            let reference = std::mem::replace(&mut cursor.reference, children[index].clone());
+            cursor.ancestors.push(CursorFrame {
+                reference,
+                children,
+                index,
+            });
+        }
+        Ok(true)
+    }
+    fn edit(&mut self, root: Option<&Reference>, change: Change) -> Result<Option<Reference>> {
+        let cursor = root.map(|r| self.cursor(r, change.key())).transpose()?;
+        let reference = cursor.as_ref().map(|c| &c.reference);
         self.stats.leaf_visits += u64::from(reference.is_some());
         let mut rows = self.rows(reference)?;
         let mut index = rows.len();
@@ -633,7 +747,7 @@ impl<S: NodeSource> WorkingTree<S> {
                 let row = (row_id, record);
                 if rows[index] == row {
                     self.stats.no_op_updates += 1;
-                    return Ok((reference.cloned().into_iter().collect(), false));
+                    return Ok(root.cloned());
                 }
                 rows[index] = row;
             }
@@ -644,62 +758,183 @@ impl<S: NodeSource> WorkingTree<S> {
                 rows.remove(index);
             }
         }
-        if rows.is_empty() {
-            if let Some(reference) = reference {
-                self.remove(reference)?;
-            }
+        let (mut splice, mut parent) = self.repair_leaves(cursor, rows)?;
+        while let Some(cursor) = parent {
+            (splice, parent) = self.repair_branches(cursor, splice)?;
         }
-        let mut reuse = Self::reuse(reference);
-        let mut output = vec![];
-
-        shape(
-            rows.into_iter().map(Ok),
-            self.options,
-            1,
-            codec::thrift::encode_row_for_splitting,
-            |rows| {
-                let key = self.table.schema().key_from_row(rows.last().unwrap())?;
-                let count = rows.len() as u64;
-                let id = self.allocate(&mut reuse)?;
-                self.write_node(id, WorkingNode::Leaf(rows), true)?;
-                output.push(Reference {
-                    location: Location::Working(id),
-                    height: 0,
-                    count,
-                    key,
-                });
-                Ok(())
-            },
-        )?;
-        self.stats.leaf_splits += output.len().saturating_sub(1) as u64;
-        Ok((output, true))
+        let mut level = splice.nodes;
+        while level.len() > 1 {
+            level = self.branches(level)?;
+        }
+        let mut root = level.single().cloned();
+        while let Some(reference) = &root {
+            if reference.height == 0 {
+                break;
+            }
+            self.stats.branch_visits += 1;
+            let mut children = self.children(reference)?;
+            if children.len() != 1 {
+                break;
+            }
+            self.remove(reference)?;
+            self.stats.root_collapses += 1;
+            root = children.pop();
+        }
+        Ok(root)
     }
-    fn branches(&mut self, children: Vec<Reference>, mut reuse: Option<u64>) -> Result<Vec<Reference>> {
-        let mut output = vec![];
+    fn leaf(&mut self, rows: Vec<Row>, reuse: &mut Option<u64>) -> Result<Reference> {
+        let key = self.table.schema().key_from_row(rows.last().unwrap())?;
+        let count = rows.len() as u64;
+        let id = self.allocate(reuse)?;
+        self.write_node(id, WorkingNode::Leaf(rows), true)?;
+        Ok(Reference {
+            location: Location::Working(id),
+            height: 0,
+            count,
+            key,
+        })
+    }
+    fn repair_leaves(
+        &mut self,
+        mut cursor: Option<LevelCursor>,
+        mut rows: Vec<Row>,
+    ) -> Result<(Splice, Option<LevelCursor>)> {
+        let parent = cursor.as_ref().and_then(LevelCursor::parent);
+        let first = match &cursor {
+            Some(cursor) => cursor.reference.key.clone(),
+            None => self.table.schema().key_from_row(rows.last().unwrap())?,
+        };
+        let mut last = first.clone();
+        let original = Self::reuse(cursor.as_ref().map(|c| &c.reference));
+        let mut reuse = original;
+        let mut nodes = Replacements::new();
+        let mut shaping = Shaping::new(self.options, 1);
+        let mut consumed = 0;
+        loop {
+            for row in rows {
+                let bytes = codec::thrift::encode_row_for_splitting(&row)?;
+                if let Some(group) = shaping.push(row, &bytes) {
+                    nodes.push(self.leaf(group, &mut reuse)?, &self.workspace)?;
+                }
+            }
+            let Some(cursor) = &mut cursor else { break };
+            consumed += 1;
+            last = cursor.reference.key.clone();
+            if Self::reuse(Some(&cursor.reference)) != original {
+                self.remove(&cursor.reference)?;
+            }
+            // A cut at an old node boundary resets the shaper to the exact state
+            // used by the untouched suffix. A partial final leaf is also valid.
+            if shaping.at_boundary() || !self.move_cursor(cursor, true)? {
+                break;
+            }
+            self.stats.leaf_visits += 1;
+            rows = self.rows(Some(&cursor.reference))?;
+        }
+        for group in shaping.finish() {
+            nodes.push(self.leaf(group, &mut reuse)?, &self.workspace)?;
+        }
+        if let Some(unused) = reuse {
+            self.pages.remove(unused)?;
+        }
+        self.stats.leaf_splits += nodes.len().saturating_sub(consumed.max(1));
+        Ok((Splice { first, last, nodes }, parent))
+    }
+    fn repair_branches(
+        &mut self,
+        mut cursor: LevelCursor,
+        mut splice: Splice,
+    ) -> Result<(Splice, Option<LevelCursor>)> {
+        // If deleting a suffix leaves one child, it belongs in the preceding
+        // branch. Include that branch before shaping so EOF matches a bulk build.
+        if splice.first != splice.last || !splice.nodes.single().is_some_and(|r| r.key == splice.first) {
+            self.move_cursor(&mut cursor, false)?;
+        }
+        let parent = cursor.parent();
+        let first = cursor.reference.key.clone();
+        let mut replacement = Some(splice.nodes.iter()?);
+        let mut complete = false;
+        let original = Self::reuse(Some(&cursor.reference));
+        let mut reuse = original;
+        let mut shaping = Shaping::new(self.options, 2);
+        let mut nodes = Replacements::new();
+        let mut consumed = 0;
+        let last = loop {
+            let children = match cursor.children.take() {
+                Some(children) => children,
+                None => {
+                    self.stats.branch_visits += 1;
+                    self.children(&cursor.reference)?.into()
+                }
+            };
+            for child in children.iter().cloned() {
+                if child.key == splice.first {
+                    for new_child in replacement.take().expect("splice starts once") {
+                        let new_child = new_child?;
+                        let bytes = encode_key(&new_child.key)?;
+                        if let Some(group) = shaping.push(new_child, &bytes) {
+                            nodes.push(self.branch(group, &mut reuse)?, &self.workspace)?;
+                        }
+                    }
+                }
+                if replacement.is_none() && !complete {
+                    complete = child.key == splice.last;
+                } else {
+                    let bytes = encode_key(&child.key)?;
+                    if let Some(group) = shaping.push(child, &bytes) {
+                        nodes.push(self.branch(group, &mut reuse)?, &self.workspace)?;
+                    }
+                }
+            }
+            consumed += 1;
+            let last = cursor.reference.key.clone();
+            if Self::reuse(Some(&cursor.reference)) != original {
+                self.remove(&cursor.reference)?;
+            }
+            if (complete && shaping.at_boundary()) || !self.move_cursor(&mut cursor, true)? {
+                break last;
+            }
+        };
+        assert!(complete, "replacement range must exist in the parent level");
+        for group in shaping.finish() {
+            nodes.push(self.branch(group, &mut reuse)?, &self.workspace)?;
+        }
+        if let Some(unused) = reuse {
+            self.pages.remove(unused)?;
+        }
+        self.stats.branch_splits += nodes.len().saturating_sub(consumed);
+        Ok((Splice { first, last, nodes }, parent))
+    }
+    fn branch(&mut self, children: Vec<Reference>, reuse: &mut Option<u64>) -> Result<Reference> {
+        let height = children[0]
+            .height
+            .checked_add(1)
+            .ok_or_else(|| BeechError::InvalidNode("tree height overflow".into()))?;
+        let count = children
+            .iter()
+            .try_fold(0u64, |n, r| n.checked_add(r.count))
+            .ok_or_else(|| BeechError::InvalidNode("row count overflow".into()))?;
+        let key = children.last().unwrap().key.clone();
+        let id = self.allocate(reuse)?;
+        self.write_node(id, WorkingNode::Branch(children), false)?;
+        Ok(Reference {
+            location: Location::Working(id),
+            height,
+            count,
+            key,
+        })
+    }
+    fn branches(&mut self, mut children: Replacements) -> Result<Replacements> {
+        let mut output = Replacements::new();
+        let mut reuse = None;
 
         shape(
-            children.into_iter().map(Ok),
+            children.iter()?.map(|r| Ok(r?)),
             self.options,
             2,
             |r| encode_key(&r.key),
             |children| {
-                let height = children[0]
-                    .height
-                    .checked_add(1)
-                    .ok_or_else(|| BeechError::InvalidNode("tree height overflow".into()))?;
-                let count = children
-                    .iter()
-                    .try_fold(0u64, |n, r| n.checked_add(r.count))
-                    .ok_or_else(|| BeechError::InvalidNode("row count overflow".into()))?;
-                let key = children.last().unwrap().key.clone();
-                let id = self.allocate(&mut reuse)?;
-                self.write_node(id, WorkingNode::Branch(children), false)?;
-                output.push(Reference {
-                    location: Location::Working(id),
-                    height,
-                    count,
-                    key,
-                });
+                output.push(self.branch(children, &mut reuse)?, &self.workspace)?;
                 Ok(())
             },
         )?;
@@ -796,6 +1031,7 @@ mod tests {
         let source = std::sync::Arc::new(Repository::new(FileStore::new(workspace.path())));
         let mut tree = WorkingTree {
             pages: WorkingNode::pages(&workspace).unwrap(),
+            workspace: workspace.clone(),
             table,
             source,
             options: BuildOptions::new(100_000, 1).unwrap(),
@@ -803,7 +1039,7 @@ mod tests {
             stats: TransactionStats::default(),
         };
         let key = vec![Scalar::Int64(1)];
-        let (mut nodes, _) = tree
+        let mut root = tree
             .edit(
                 None,
                 Change::Insert {
@@ -811,30 +1047,26 @@ mod tests {
                     row_id: 0,
                     record: key.clone(),
                 },
-                true,
             )
             .unwrap();
         for id in 1..100 {
-            let (next, changed) = tree
+            root = tree
                 .edit(
-                    Some(&nodes[0]),
+                    root.as_ref(),
                     Change::Update {
                         key: key.clone(),
                         row_id: id,
                         record: key.clone(),
                     },
-                    true,
                 )
                 .unwrap();
-            assert!(changed);
-            nodes = next;
-            assert_eq!(tree.rows(Some(&nodes[0])).unwrap(), vec![(id, key.clone())]);
+            assert_eq!(tree.rows(root.as_ref()).unwrap(), vec![(id, key.clone())]);
             assert_eq!(tree.stats.leaf_writes, id as u64 + 1);
             assert_eq!(tree.stats.leaf_visits, id as u64);
             assert_eq!(tree.pages.stats().bytes_written, 0);
             assert_eq!(tree.next_id, 1);
             assert_eq!(std::fs::read_dir(workspace.path()).unwrap().count(), 1);
         }
-        tree.remove(&nodes[0]).unwrap();
+        tree.remove(&root.unwrap()).unwrap();
     }
 }

@@ -1,7 +1,7 @@
 use crate::{BuildOptions, Change, ObjectSink, TransactionStats};
 use beech_core::{
-    BeechError, Id, Key, KeyOrdering, NodeRef, NodeSource, Result, Row, Scalar, Table, TableSchema,
     codec::thrift::{decode_key, encode_key},
+    BeechError, Id, Key, KeyOrdering, NodeRef, NodeSource, Result, Row, Scalar, Table, TableSchema,
 };
 use beech_disk::{ExternalSort, SortLimits, SortedRuns, Spool, Workspace};
 use std::{
@@ -126,6 +126,7 @@ impl Transaction {
         crate::update::apply_ordered(
             records(reader, Change::read),
             crate::update::WorkingNode::pages_with_budget(&workspace, self.decoded_budget)?,
+            workspace,
             &updated,
             input_bytes,
             source,
@@ -375,8 +376,8 @@ mod framing_tests {
 mod failure_tests {
     use super::*;
     use beech_core::{
-        DataType, Field,
         storage::{FileStore, Repository},
+        DataType, Field,
     };
     struct NoWrites;
     impl ObjectSink for NoWrites {
@@ -400,12 +401,11 @@ mod failure_tests {
             let mut tx = Transaction::new(schema(), SortLimits::default()).unwrap();
             let path = tx.scratch.as_ref().unwrap().1.path().to_path_buf();
             tx.push(insert(1)).unwrap();
-            assert!(
-                tx.push(Change::Delete {
+            assert!(tx
+                .push(Change::Delete {
                     key: vec![Scalar::Utf8("bad".into())]
                 })
-                .is_err()
-            );
+                .is_err());
             assert!(!path.exists());
             assert!(tx.push(insert(2)).is_err());
             if build {
@@ -442,23 +442,22 @@ mod failure_tests {
         let reader = input.reader().unwrap();
         let pages = beech_disk::PageStore::with_store(
             FailStore {
-                _workspace: workspace,
+                _workspace: workspace.clone(),
             },
             |_, _| Ok(()),
             |_| Err(io::Error::other("unexpected decode")),
         );
-        assert!(
-            crate::update::apply_ordered(
-                records(reader, Change::read),
-                pages,
-                &table,
-                0,
-                &source,
-                &mut NoWrites,
-                BuildOptions::default(),
-            )
-            .is_err()
-        );
+        assert!(crate::update::apply_ordered(
+            records(reader, Change::read),
+            pages,
+            workspace,
+            &table,
+            0,
+            &source,
+            &mut NoWrites,
+            BuildOptions::default(),
+        )
+        .is_err());
         drop(input);
         assert!(!path.exists());
     }

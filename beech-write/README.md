@@ -33,8 +33,11 @@ are parallel; merge, validation and tree shaping remain sequential. File output
 uses the same reusable worker scheduler with a separate pool.
 
 `apply` processes the input spool in submission order. Each mutation finds its
-leaf in a private working tree, reads that leaf, applies the change, and reshapes
-it using `ProbShaper`. Modified ancestors are reshaped too. Unchanged nodes retain
+leaf in a private working tree, applies the change, and reshapes using the same
+`ProbShaper` rules as bulk construction. Repair continues through following leaves
+until a new boundary aligns with an old boundary, or the end of the table is reached.
+The replacement range is repaired at each parent level, across parent boundaries
+when necessary. Unchanged nodes retain
 immutable references; modified nodes use private temporary IDs in a
 `beech-disk::PageStore`, backed by a disposable single-process redb database.
 Decoded working nodes use an 8 MiB LRU by default. Repeated edits replace the
@@ -50,6 +53,9 @@ unfinished edits. `apply` changes its private root immediately, `scan` plus
 `next_row` streams the current key-ordered view one row at a time, and `finish`
 stages only the reachable final nodes, directly from the decoded cache or redb.
 Finalization does not flush dirty nodes to redb before encoding final objects.
+After an edit, an active scan resumes in the current tree strictly after its last
+returned key, discarding buffered rows and references. Edits ahead of that key are
+visible; an exhausted scan stays exhausted.
 Its scan retains one active decoded leaf in addition to the working-node LRU. Dropping the working table rolls back its scratch state. SQLite uses this interface for
 read-your-writes transactions.
 
@@ -75,9 +81,19 @@ node values and owned vector/string/binary capacities. LRU bookkeeping, allocato
 overhead and temporary clones are excluded. Drop discards dirty cached values;
 `PageStore::flush` explicitly writes them if a caller needs a scratch checkpoint.
 
-Splitting is local; there is no boundary realignment or sibling rebalancing.
-Deletions can leave underfull branches. The resulting tree is valid but its shape
-and root ID can depend on update history, rather than matching a fresh build.
+Starting from an empty table or a bulk-built tree, identical stored rows (including
+row IDs), schema, shaping options, and codec profile produce the same tree root
+regardless of insertion order or transaction boundaries. Updates and deletions
+also preserve bulk-build boundaries, including folding a final one-child branch
+into its predecessor. Repair reuses nodes outside the affected range, but may
+reach the end of a level if boundaries do not realign. Repair reuses the ancestor
+path from its initial descent. A single replacement reference stays in memory;
+longer sequences spool to disk. Row data is streamed one leaf at a time.
+Existing trees created by the earlier local-only updater remain readable; rebuild
+them once to establish canonical boundaries before relying on this guarantee.
+Changing shaping options on an existing tree likewise requires a rebuild for
+canonical results. Transaction IDs still include timestamps and history and need
+not match for equal table contents.
 Row IDs are supplied by callers, preserved by the builder, and distinct from
 keys; callers needing unique row IDs must allocate them accordingly.
 
@@ -125,14 +141,15 @@ publication, merge, and cursor integration tests.
 ## Transaction statistics and demo
 
 `Transaction::apply_with_stats` returns `(Table, TransactionStats)`. It records
-operation/no-op counts, leaf and branch visits, temporary rewrites, local splits,
+operation/no-op counts, leaf and branch visits, temporary rewrites, net splits,
 root collapses, final staged objects/bytes, elapsed apply time, peak logical
 scratch payload bytes and cumulative encoded page writes. Visits include repeated
 visits and no-ops; they are not distinct-node
-counts or physical disk reads. Finalization reads are excluded from visits.
+counts or physical disk reads. Boundary repair can visit neighboring nodes and
+revisit ancestors. Finalization reads are excluded from visits.
 Scratch peak includes the input spool and live encoded temporary nodes, but not
-redb page overhead/cache, publication staging, filesystem allocation overhead, or
-the existing repository. Encoded writes do not measure physical disk I/O. Staged
+repair-reference spools, redb page overhead/cache, publication staging, filesystem
+allocation overhead, or the existing repository. Encoded writes do not measure physical disk I/O. Staged
 bytes count bytes passed to the sink before possible deduplication. Statistics
 currently cover ordered updates, not the bulk builder or snapshot publication.
 
