@@ -53,12 +53,20 @@ struct InternalNode {
   3: required list<NodeRef> children
 }
 
+struct Index {
+  1: required string name,
+  2: required list<i32> columns,
+  3: optional NodeRef root,
+}
+
 struct Table {
   1: required string name,
   2: required Schema schema,
   3: optional NodeRef root,
   // Highest row ID assigned, retained after deletion; -1 for a new empty table.
-  4: required i64 max_row_id
+  4: required i64 max_row_id,
+  // Sorted by name. Absent for tables without secondary indexes.
+  5: optional list<Index> indexes,
 }
 
 struct TableRef {

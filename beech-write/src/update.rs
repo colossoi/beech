@@ -317,6 +317,11 @@ impl WorkingTable {
         options: BuildOptions,
         budget: usize,
     ) -> Result<Self> {
+        if !table.indexes().is_empty() {
+            return Err(BeechError::Query(
+                "row edits on tables with secondary indexes are not supported yet".into(),
+            ));
+        }
         let workspace = beech_disk::Workspace::new()?;
         let root = table.root().map(Reference::stored);
         let max_row_id = table.max_row_id();

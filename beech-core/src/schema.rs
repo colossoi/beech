@@ -52,6 +52,21 @@ impl TableSchema {
     pub fn key_columns(&self) -> &[usize] {
         &self.key_columns
     }
+    /// Base column projection and derived schema for a secondary index.
+    pub fn index_layout(&self, columns: &[usize]) -> Result<(Vec<usize>, Self)> {
+        let mut seen = HashSet::new();
+        if columns.is_empty() || columns.iter().any(|&i| i >= self.fields().len() || !seen.insert(i)) {
+            bail!(
+                Schema,
+                "index columns must be a nonempty, unique list of column positions"
+            );
+        }
+        let mut projection = columns.to_vec();
+        projection.extend(self.key_columns.iter().copied().filter(|i| seen.insert(*i)));
+        let fields = projection.iter().map(|&i| self.fields()[i].as_ref().clone()).collect();
+        let schema = Self::new(fields, (0..projection.len()).collect())?;
+        Ok((projection, schema))
+    }
     pub(crate) fn column_key_index(&self, col: usize) -> Option<usize> {
         self.key_columns.iter().position(|&k| k == col)
     }

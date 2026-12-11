@@ -691,6 +691,100 @@ impl TSerializable for InternalNode {
 }
 
 //
+// Index
+//
+
+#[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub struct Index {
+    pub name: String,
+    pub columns: Vec<i32>,
+    pub root: Option<NodeRef>,
+}
+
+impl Index {
+    pub fn new<F3>(name: String, columns: Vec<i32>, root: F3) -> Index
+    where
+        F3: Into<Option<NodeRef>>,
+    {
+        Index {
+            name,
+            columns,
+            root: root.into(),
+        }
+    }
+}
+
+impl TSerializable for Index {
+    fn read_from_in_protocol(i_prot: &mut dyn TInputProtocol) -> thrift::Result<Index> {
+        i_prot.read_struct_begin()?;
+        let mut f_1: Option<String> = None;
+        let mut f_2: Option<Vec<i32>> = None;
+        let mut f_3: Option<NodeRef> = None;
+        loop {
+            let field_ident = i_prot.read_field_begin()?;
+            if field_ident.field_type == TType::Stop {
+                break;
+            }
+            let field_id = field_id(&field_ident)?;
+            match field_id {
+                1 => {
+                    let val = i_prot.read_string()?;
+                    f_1 = Some(val);
+                }
+                2 => {
+                    let list_ident = i_prot.read_list_begin()?;
+                    let mut val: Vec<i32> = Vec::with_capacity(list_ident.size as usize);
+                    for _ in 0..list_ident.size {
+                        let list_elem_4 = i_prot.read_i32()?;
+                        val.push(list_elem_4);
+                    }
+                    i_prot.read_list_end()?;
+                    f_2 = Some(val);
+                }
+                3 => {
+                    let val = NodeRef::read_from_in_protocol(i_prot)?;
+                    f_3 = Some(val);
+                }
+                _ => {
+                    i_prot.skip(field_ident.field_type)?;
+                }
+            };
+            i_prot.read_field_end()?;
+        }
+        i_prot.read_struct_end()?;
+        verify_required_field_exists("Index.name", &f_1)?;
+        verify_required_field_exists("Index.columns", &f_2)?;
+        let ret = Index {
+            name: f_1.expect("auto-generated code should have checked for presence of required fields"),
+            columns: f_2.expect("auto-generated code should have checked for presence of required fields"),
+            root: f_3,
+        };
+        Ok(ret)
+    }
+    fn write_to_out_protocol(&self, o_prot: &mut dyn TOutputProtocol) -> thrift::Result<()> {
+        let struct_ident = TStructIdentifier::new("Index");
+        o_prot.write_struct_begin(&struct_ident)?;
+        o_prot.write_field_begin(&TFieldIdentifier::new("name", TType::String, 1))?;
+        o_prot.write_string(&self.name)?;
+        o_prot.write_field_end()?;
+        o_prot.write_field_begin(&TFieldIdentifier::new("columns", TType::List, 2))?;
+        o_prot.write_list_begin(&TListIdentifier::new(TType::I32, self.columns.len() as i32))?;
+        for e in &self.columns {
+            o_prot.write_i32(*e)?;
+        }
+        o_prot.write_list_end()?;
+        o_prot.write_field_end()?;
+        if let Some(ref fld_var) = self.root {
+            o_prot.write_field_begin(&TFieldIdentifier::new("root", TType::Struct, 3))?;
+            fld_var.write_to_out_protocol(o_prot)?;
+            o_prot.write_field_end()?
+        }
+        o_prot.write_field_stop()?;
+        o_prot.write_struct_end()
+    }
+}
+
+//
 // Table
 //
 
@@ -700,18 +794,21 @@ pub struct Table {
     pub schema: Schema,
     pub root: Option<NodeRef>,
     pub max_row_id: i64,
+    pub indexes: Option<Vec<Index>>,
 }
 
 impl Table {
-    pub fn new<F3>(name: String, schema: Schema, root: F3, max_row_id: i64) -> Table
+    pub fn new<F3, F5>(name: String, schema: Schema, root: F3, max_row_id: i64, indexes: F5) -> Table
     where
         F3: Into<Option<NodeRef>>,
+        F5: Into<Option<Vec<Index>>>,
     {
         Table {
             name,
             schema,
             root: root.into(),
             max_row_id,
+            indexes: indexes.into(),
         }
     }
 }
@@ -723,6 +820,7 @@ impl TSerializable for Table {
         let mut f_2: Option<Schema> = None;
         let mut f_3: Option<NodeRef> = None;
         let mut f_4: Option<i64> = None;
+        let mut f_5: Option<Vec<Index>> = None;
         loop {
             let field_ident = i_prot.read_field_begin()?;
             if field_ident.field_type == TType::Stop {
@@ -746,6 +844,16 @@ impl TSerializable for Table {
                     let val = i_prot.read_i64()?;
                     f_4 = Some(val);
                 }
+                5 => {
+                    let list_ident = i_prot.read_list_begin()?;
+                    let mut val: Vec<Index> = Vec::with_capacity(list_ident.size as usize);
+                    for _ in 0..list_ident.size {
+                        let list_elem_5 = Index::read_from_in_protocol(i_prot)?;
+                        val.push(list_elem_5);
+                    }
+                    i_prot.read_list_end()?;
+                    f_5 = Some(val);
+                }
                 _ => {
                     i_prot.skip(field_ident.field_type)?;
                 }
@@ -762,6 +870,7 @@ impl TSerializable for Table {
             root: f_3,
             max_row_id: f_4
                 .expect("auto-generated code should have checked for presence of required fields"),
+            indexes: f_5,
         };
         Ok(ret)
     }
@@ -782,6 +891,15 @@ impl TSerializable for Table {
         o_prot.write_field_begin(&TFieldIdentifier::new("max_row_id", TType::I64, 4))?;
         o_prot.write_i64(self.max_row_id)?;
         o_prot.write_field_end()?;
+        if let Some(ref fld_var) = self.indexes {
+            o_prot.write_field_begin(&TFieldIdentifier::new("indexes", TType::List, 5))?;
+            o_prot.write_list_begin(&TListIdentifier::new(TType::Struct, fld_var.len() as i32))?;
+            for e in fld_var {
+                e.write_to_out_protocol(o_prot)?;
+            }
+            o_prot.write_list_end()?;
+            o_prot.write_field_end()?
+        }
         o_prot.write_field_stop()?;
         o_prot.write_struct_end()
     }
@@ -898,8 +1016,8 @@ impl TSerializable for Transaction {
                     let list_ident = i_prot.read_list_begin()?;
                     let mut val: Vec<TableRef> = Vec::with_capacity(list_ident.size as usize);
                     for _ in 0..list_ident.size {
-                        let list_elem_4 = TableRef::read_from_in_protocol(i_prot)?;
-                        val.push(list_elem_4);
+                        let list_elem_6 = TableRef::read_from_in_protocol(i_prot)?;
+                        val.push(list_elem_6);
                     }
                     i_prot.read_list_end()?;
                     f_3 = Some(val);

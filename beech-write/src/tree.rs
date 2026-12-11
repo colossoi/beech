@@ -2,7 +2,8 @@ use crate::transaction::records;
 use crate::{batch_from_rows, transaction::RefRecord, BuildOptions, Change, ObjectSink, Transaction};
 use beech_core::{
     codec::{self, EncodedNode},
-    BeechError, InternalNode, NodeRef, Result, Row, Table, TableSchema,
+    query::{RowCursor, ScanRequest},
+    BeechError, InternalNode, NodeRef, NodeSource, Result, Row, Table, TableSchema,
 };
 use beech_disk::{SortLimits, Spool, Workspace};
 use beech_shaper::ProbShaper;
@@ -15,9 +16,20 @@ pub fn build_table<W: ObjectSink>(
     rows: impl IntoIterator<Item = Row>,
     options: BuildOptions,
 ) -> Result<Table> {
+    build_rows(writer, name, schema, rows.into_iter().map(Ok), options)
+}
+
+fn build_rows(
+    writer: &mut impl ObjectSink,
+    name: String,
+    schema: TableSchema,
+    rows: impl IntoIterator<Item = Result<Row>>,
+    options: BuildOptions,
+) -> Result<Table> {
     Table::new(name.clone(), schema.clone(), None, -1)?;
     let mut transaction = Transaction::new(schema.clone(), SortLimits::default())?;
     for row in rows {
+        let row = row?;
         transaction.push(Change::Insert {
             key: schema.key_from_row(&row)?,
             row_id: row.0,
@@ -26,6 +38,30 @@ pub fn build_table<W: ObjectSink>(
     }
     transaction.build(name, writer, options)
 }
+
+/// Build a secondary index from an immutable table and return its updated descriptor.
+/// Publish the descriptor with the same writer that stages the index nodes.
+pub fn build_index(
+    writer: &mut impl ObjectSink,
+    source: &impl NodeSource,
+    table: &Table,
+    name: String,
+    columns: Vec<usize>,
+    options: BuildOptions,
+) -> Result<Table> {
+    if name.is_empty() || table.indexes().contains_key(&name) {
+        return Err(BeechError::Schema(format!(
+            "empty or duplicate index name {name:?}"
+        )));
+    }
+    let (projection, schema) = table.schema().index_layout(&columns)?;
+    let mut request = ScanRequest::all(table);
+    request.projection = projection;
+    let rows = RowCursor::with_request(source, table, request)?;
+    let index = build_rows(writer, name.clone(), schema, rows, options)?;
+    table.clone().with_index(name, columns, index.root().cloned())
+}
+
 fn save_node(writer: &mut impl ObjectSink, node: EncodedNode) -> Result<NodeRef> {
     writer.put(node.reference().id(), node.bytes())?;
     Ok(node.reference().clone())

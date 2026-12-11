@@ -231,7 +231,25 @@ pub struct Table {
     schema: TableSchema,
     root: Option<NodeRef>,
     max_row_id: i64,
+    indexes: BTreeMap<String, Index>,
 }
+
+/// A secondary tree ordered by these columns, followed by any missing primary key columns.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Index {
+    columns: Vec<usize>,
+    root: Option<NodeRef>,
+}
+impl Index {
+    /// Indexed column positions in the base schema, in sort order.
+    pub fn columns(&self) -> &[usize] {
+        &self.columns
+    }
+    pub fn root(&self) -> Option<&NodeRef> {
+        self.root.as_ref()
+    }
+}
+
 impl Table {
     pub fn name(&self) -> &str {
         &self.name
@@ -241,6 +259,40 @@ impl Table {
     }
     pub fn root(&self) -> Option<&NodeRef> {
         self.root.as_ref()
+    }
+    pub fn indexes(&self) -> &BTreeMap<String, Index> {
+        &self.indexes
+    }
+    /// Open an index as a table for use with the ordinary scan engine.
+    pub fn index_table(&self, name: &str) -> Result<Self> {
+        let index = self.indexes.get(name).ok_or_else(|| beech_error!(Query, "unknown index {name:?}"))?;
+        let (_, schema) = self.schema.index_layout(&index.columns)?;
+        Self::new(name, schema, index.root.clone(), self.max_row_id)
+    }
+    /// Attach a built index whose entries describe this exact base snapshot.
+    pub fn with_index(mut self, name: String, columns: Vec<usize>, root: Option<NodeRef>) -> Result<Self> {
+        if name.is_empty() || self.indexes.contains_key(&name) {
+            bail!(Schema, "empty or duplicate index name {name:?}");
+        }
+        let (_, schema) = self.schema.index_layout(&columns)?;
+        if let Some(root) = &root {
+            root.validate(&schema)?;
+        }
+        if root.as_ref().map(NodeRef::row_count) != self.root.as_ref().map(NodeRef::row_count) {
+            bail!(
+                InvalidNode,
+                "index {name:?}: row count does not match the base tree"
+            );
+        }
+        self.indexes.insert(name, Index { columns, root });
+        Ok(self)
+    }
+    /// Remove an index from this table descriptor. Earlier snapshots retain it.
+    pub fn without_index(mut self, name: &str) -> Result<Self> {
+        if self.indexes.remove(name).is_none() {
+            bail!(Query, "unknown index {name:?}");
+        }
+        Ok(self)
     }
     /// Highest assigned row ID, including deleted rows; -1 for a new empty table.
     pub fn max_row_id(&self) -> i64 {
@@ -253,6 +305,12 @@ impl Table {
     }
     /// Replace the tree while preserving table metadata, including row-ID allocation.
     pub fn with_root(&self, root: Option<NodeRef>) -> Result<Self> {
+        if !self.indexes.is_empty() && self.root != root {
+            bail!(
+                Query,
+                "changing the base root requires replacing its secondary indexes"
+            );
+        }
         let mut table = self.clone();
         table.root = root;
         table.validate()?;
@@ -269,6 +327,7 @@ impl Table {
             schema,
             root,
             max_row_id,
+            indexes: BTreeMap::new(),
         };
         table.validate()?;
         Ok(table)

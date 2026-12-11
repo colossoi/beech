@@ -33,6 +33,15 @@ pub(super) fn metadata(value: &Metadata) -> usize {
                     + t.name.capacity()
                     + schema_size(&t.schema)
                     + t.root.as_ref().map_or(0, reference_size)
+                    + t.indexes()
+                        .iter()
+                        .map(|(name, index)| {
+                            size_of::<(String, crate::Index)>()
+                                + name.capacity()
+                                + size_of_val(index.columns())
+                                + index.root().map_or(0, reference_size)
+                        })
+                        .sum::<usize>()
             }
             Metadata::Schema(s) => schema_size(s),
             Metadata::Internal(n) => {

@@ -452,8 +452,17 @@ pub struct RowCursor<'a> {
 impl<'a> RowCursor<'a> {
     pub fn new(source: &'a dyn NodeSource, table: &Table, predicates: Vec<Predicate>) -> Result<Self> {
         let mut request = ScanRequest::all(table);
-        request.include_row_id = true;
         request.predicates = predicates;
+        Self::with_request(source, table, request)
+    }
+
+    /// Materialize the requested columns in order, along with the row ID.
+    pub fn with_request(
+        source: &'a dyn NodeSource,
+        table: &Table,
+        mut request: ScanRequest,
+    ) -> Result<Self> {
+        request.include_row_id = true;
         Ok(Self {
             scan: Scan::new(source, table, request)?,
             batch: None,

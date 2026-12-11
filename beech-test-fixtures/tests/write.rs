@@ -59,6 +59,102 @@ fn write_many_rows_grows_to_multiple_levels() {
     assert_eq!(ids.len(), 2000);
 }
 
+#[test]
+fn secondary_index_reopens_and_scans_in_index_key_order() {
+    use beech_core::query::{KeyRange, ScanRequest};
+    use beech_write::{build_index, publish_table, WorkingTable};
+
+    let schema = TableSchema::new(
+        vec![
+            Field::new("account", DataType::Int32, false),
+            Field::new("order", DataType::Int32, false),
+            Field::new("status", DataType::Int32, true),
+            Field::new("address", DataType::Utf8, false),
+        ],
+        vec![0, 1],
+    )
+    .unwrap();
+    let rows: Vec<_> = (0..64)
+        .map(|id| {
+            (
+                id + 100,
+                vec![
+                    Scalar::Int32((id % 2) as i32),
+                    Scalar::Int32(id as i32),
+                    if id % 3 == 0 { Scalar::Null } else { Scalar::Int32((id % 3) as i32) },
+                    Scalar::Utf8(format!("address-{id}")),
+                ],
+            )
+        })
+        .collect();
+    let (store, source, before) = build_simple_table("orders", rows.clone(), schema, 64, 16).unwrap();
+    let source = Arc::new(source);
+    let old = source
+        .snapshot(
+            beech_core::Id::from_hex(std::str::from_utf8(&store.get("root").unwrap()).unwrap()).unwrap(),
+        )
+        .unwrap();
+    let mut writer = store.writer();
+    let opts = BuildOptions::new(64, 16).unwrap();
+    let indexed = build_index(
+        &mut writer,
+        source.as_ref(),
+        &before,
+        "by_status".into(),
+        vec![2, 0],
+        opts,
+    )
+    .unwrap();
+    let publication = publish_table(
+        &mut writer,
+        &indexed,
+        old.transaction().tables().clone(),
+        Some(source.get_root(&old.root_id()).unwrap().transaction_id()),
+    )
+    .unwrap();
+    writer.commit().unwrap();
+
+    let source = Arc::new(store.node_source());
+    let after = source.snapshot(publication.root_id).unwrap().table("orders").unwrap();
+    assert_eq!(after.as_ref(), &indexed);
+    assert_eq!(after.root(), before.root());
+    assert!(old.table("orders").unwrap().indexes().is_empty());
+    let index = after.index_table("by_status").unwrap();
+    assert!(index.root().unwrap().height() > 0);
+    assert_eq!(
+        index.schema().fields().iter().map(|f| f.name().as_str()).collect::<Vec<_>>(),
+        ["status", "account", "order"],
+    );
+
+    let mut request = ScanRequest::all(&index);
+    request.range = KeyRange::prefix(vec![Scalar::Null]);
+    request.projection = vec![2];
+    let actual = RowCursor::with_request(source.as_ref(), &index, request)
+        .unwrap()
+        .collect::<beech_core::Result<Vec<_>>>()
+        .unwrap();
+    let mut expected: Vec<_> = rows.iter().filter(|row| row.1[2].is_null()).collect();
+    expected.sort_by_key(|row| (row.0 % 2, row.0));
+    assert_eq!(
+        actual,
+        expected.into_iter().map(|row| (row.0, vec![row.1[1].clone()])).collect::<Vec<_>>(),
+    );
+
+    let mut writer = store.writer();
+    let rejected = apply_changes(
+        [Change::Delete {
+            key: vec![Scalar::Int32(0), Scalar::Int32(0)],
+        }],
+        &after,
+        source.as_ref(),
+        &mut writer,
+        opts,
+    );
+    assert!(rejected.is_err());
+    assert_eq!(writer.num_to_commit(), 0);
+    assert!(WorkingTable::new(after.as_ref().clone(), source, opts).is_err());
+}
+
 // --- Merge ----------------------------------------------------------
 
 fn build_seed_tree(n: i64) -> (MemoryStore, Arc<Table>, NodeRef) {

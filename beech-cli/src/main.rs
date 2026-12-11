@@ -268,7 +268,12 @@ fn inspect(directory: &Path, id: Id) -> anyhow::Result<NodeInspection> {
         while let Some(reference) = pending.pop() {
             if reference.id() == id {
                 let (node_type, children, keys) = if reference.height() == 0 {
-                    let leaf_table = table.with_root(Some(reference.clone()))?;
+                    let leaf_table = beech_core::Table::new(
+                        table.name(),
+                        table.schema().clone(),
+                        Some(reference.clone()),
+                        table.max_row_id(),
+                    )?;
                     let keys = RowCursor::new(&snapshot, &leaf_table, vec![])?
                         .map(|row| Ok(format!("{:?}", table.schema().key_from_row(&row?)?)))
                         .collect::<beech_core::Result<Vec<_>>>()?;

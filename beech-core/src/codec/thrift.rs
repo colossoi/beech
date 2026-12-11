@@ -289,6 +289,29 @@ pub fn encode_table(table: &Table) -> Result<EncodedObject> {
     table.validate()?;
     u32::try_from(table.name.len())
         .map_err(|_| beech_error!(Wire, "table name exceeds Thrift string representation"))?;
+    i32::try_from(table.indexes.len())
+        .map_err(|_| beech_error!(Wire, "index count exceeds Thrift i32 representation"))?;
+    let indexes = table
+        .indexes
+        .iter()
+        .map(|(name, index)| {
+            u32::try_from(name.len())
+                .map_err(|_| beech_error!(Wire, "index name exceeds Thrift string representation"))?;
+            let columns = index
+                .columns
+                .iter()
+                .map(|&column| {
+                    i32::try_from(column)
+                        .map_err(|_| beech_error!(Wire, "index column exceeds Thrift i32 representation"))
+                })
+                .collect::<Result<Vec<_>>>()?;
+            Ok(g::Index::new(
+                name.clone(),
+                columns,
+                index.root.as_ref().map(to_ref).transpose()?,
+            ))
+        })
+        .collect::<Result<Vec<_>>>()?;
     encode(
         FormatTag::Table,
         &g::Table::new(
@@ -296,18 +319,39 @@ pub fn encode_table(table: &Table) -> Result<EncodedObject> {
             to_thrift_schema(&table.schema)?,
             table.root.as_ref().map(to_ref).transpose()?,
             table.max_row_id(),
+            (!indexes.is_empty()).then_some(indexes),
         ),
     )
     .map(|bytes| EncodedObject::new(FormatTag::Table, bytes))
 }
 pub fn decode_table(bytes: &[u8]) -> Result<Table> {
     let t: g::Table = decode(FormatTag::Table, bytes)?;
-    Table::new(
+    let mut table = Table::new(
         t.name,
         from_thrift_schema(t.schema)?,
         t.root.map(from_ref).transpose()?,
         t.max_row_id,
-    )
+    )?;
+    if let Some(indexes) = t.indexes {
+        if indexes.is_empty() || indexes.windows(2).any(|pair| pair[0].name >= pair[1].name) {
+            bail!(
+                Wire,
+                "secondary indexes must be absent or nonempty and strictly sorted"
+            );
+        }
+        for index in indexes {
+            let columns = index
+                .columns
+                .into_iter()
+                .map(|column| {
+                    usize::try_from(column)
+                        .map_err(|_| beech_error!(Wire, "negative index column {column}"))
+                })
+                .collect::<Result<Vec<_>>>()?;
+            table = table.with_index(index.name, columns, index.root.map(from_ref).transpose()?)?;
+        }
+    }
+    Ok(table)
 }
 fn micros(time: SystemTime) -> Result<i64> {
     let (negative, d) = match time.duration_since(UNIX_EPOCH) {

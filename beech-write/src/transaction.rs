@@ -117,6 +117,11 @@ impl Transaction {
             ));
         }
         let (mut input, workspace) = self.scratch.take().ok_or_else(failed)?;
+        if !input.is_empty() && !table.indexes().is_empty() {
+            return Err(BeechError::Query(
+                "row edits on tables with secondary indexes are not supported yet".into(),
+            ));
+        }
         let mut updated = table.clone();
         if let Some(id) = self.max_row_id {
             updated = updated.with_max_row_id(id);
