@@ -21,13 +21,10 @@ use arrow_array::{
 use beech_core::{
     BeechError, DataType, Decimal, Id, KeyOrdering, RecordBatch, Row, Scalar, Table,
     plan::CandidateConstraint,
-    query::{ConstraintOp, Scan},
+    query::{ConstraintOp, KeyRange, RowCursor, Scan, ScanRequest, predicate_range},
     storage::{FileStore, Repository},
 };
-use beech_write::{
-    BuildOptions, Change, FileWriter, WorkingScan, WorkingTable, Writer,
-    publish_table,
-};
+use beech_write::{Change, FileWriter, WorkingScan, Writer, publish_table};
 use plan::AccessPlan;
 use rusqlite::{
     Result,
@@ -48,8 +45,10 @@ use std::{
 
 mod plan;
 mod row_keys;
+mod working;
 
 use row_keys::RowKeys;
+use working::WorkingTables;
 
 #[repr(C)]
 struct BeechTable {
@@ -57,6 +56,8 @@ struct BeechTable {
     repository: Arc<Repository>,
     table: Arc<Table>,
     table_id: Id,
+    // Prepared statements survive commits. Their column layout belongs to this connection.
+    plan_table_id: Id,
     data_path: PathBuf,
     table_name: String,
     root_id: Id,
@@ -66,7 +67,7 @@ struct BeechTable {
 }
 
 struct WriteState {
-    working: RefCell<WorkingTable>,
+    working: RefCell<WorkingTables>,
     row_keys: RefCell<RowKeys>,
     dirty: bool,
     pending_commit: Option<PendingCommit>,
@@ -77,6 +78,7 @@ struct PendingCommit {
     table: Table,
     root_id: Id,
     table_id: Id,
+    transaction_id: Id,
 }
 
 impl BeechTable {
@@ -97,6 +99,7 @@ impl BeechTable {
             repository,
             table,
             table_id,
+            plan_table_id: table_id,
             data_path: path.to_owned(),
             table_name: table_name.into(),
             root_id,
@@ -109,11 +112,7 @@ impl BeechTable {
     fn ensure_write(&mut self) -> beech_core::Result<&mut WriteState> {
         if self.write.is_none() {
             self.write = Some(WriteState {
-                working: RefCell::new(WorkingTable::new(
-                    self.table.as_ref().clone(),
-                    self.repository.clone(),
-                    BuildOptions::default(),
-                )?),
+                working: RefCell::new(WorkingTables::new(&self.table, &self.repository)?),
                 row_keys: RefCell::new(RowKeys::new()?),
                 dirty: false,
                 pending_commit: None,
@@ -192,9 +191,14 @@ unsafe impl<'vtab> VTab<'vtab> for BeechTable {
             candidates.push(CandidateConstraint { column, op });
             sqlite_indexes.push(index);
         }
-        let (mut plan, selected) =
-            AccessPlan::select(self.table_id, &self.table, &candidates).map_err(into_rusqlite_error)?;
-        plan.preserves_order = order_by_matches_key(info, &self.table);
+        let (mut plan, selected, index) =
+            AccessPlan::best(self.plan_table_id, &self.table, &candidates).map_err(into_rusqlite_error)?;
+        let key_columns = index.map_or(self.table.schema().key_columns(), |(_, name)| {
+            self.table.indexes()[name].columns()
+        });
+        // Each xFilter sees one value per equality. SQLite sorts across separate IN scans.
+        let fixed = plan.search.iter().take_while(|s| s.op == ConstraintOp::Eq).count();
+        plan.preserves_order = order_by_matches_key(info, &self.table, key_columns, fixed);
         let used = info.col_used();
         // SQLite bit 63 represents every column from index 63 onward.
         plan.projection.retain(|&column| used & (1u64 << column.min(63)) != 0);
@@ -208,7 +212,17 @@ unsafe impl<'vtab> VTab<'vtab> for BeechTable {
         info.set_order_by_consumed(plan.preserves_order);
         info.set_estimated_cost(plan.estimate.estimated_cost);
         info.set_estimated_rows(plan.estimate.estimated_rows);
-        info.set_idx_str(&to_hex(&plan.encode().map_err(into_rusqlite_error)?));
+        let mut description = to_hex(&plan.encode().map_err(into_rusqlite_error)?);
+        if let Some((ordinal, name)) = index {
+            // idxStr is displayed by EXPLAIN. Use the ordinal to resolve even names containing NUL.
+            info.set_idx_num(
+                i32::try_from(ordinal + 1)
+                    .map_err(|_| rusqlite::Error::ModuleError("too many indexes".into()))?,
+            );
+            description.push(' ');
+            description.push_str(&name.replace('\0', "\\0"));
+        }
+        info.set_idx_str(&description);
         Ok(true)
     }
 
@@ -222,6 +236,9 @@ unsafe impl<'vtab> VTab<'vtab> for BeechTable {
             projection: Vec::new(),
             transaction_scan: None,
             transaction_row: None,
+            index_keys: None,
+            index_name: None,
+            primary_key_slots: Vec::new(),
         })
     }
 }
@@ -239,10 +256,10 @@ impl UpdateVTab<'_> for BeechTable {
         let key = match state.row_keys.get_mut().remove(row_id).map_err(into_rusqlite_error)? {
             Some(key) => key,
             None => {
-                let row = working
-                    .row_by_id(row_id)
-                    .map_err(into_rusqlite_error)?
-                    .ok_or_else(|| rusqlite::Error::ModuleError(format!("no row with rowid {row_id}")))?;
+                let row =
+                    working.base.row_by_id(row_id).map_err(into_rusqlite_error)?.ok_or_else(|| {
+                        rusqlite::Error::ModuleError(format!("no row with rowid {row_id}"))
+                    })?;
                 schema.key_from_row(&row).map_err(into_rusqlite_error)?
             }
         };
@@ -260,14 +277,14 @@ impl UpdateVTab<'_> for BeechTable {
         let state = self.ensure_write().map_err(into_rusqlite_error)?;
         let working = state.working.get_mut();
         let (row_id, explicit_row_id) = match requested {
-            ValueRef::Null => (working.next_row_id().map_err(into_rusqlite_error)?, false),
+            ValueRef::Null => (working.base.next_row_id().map_err(into_rusqlite_error)?, false),
             value => (sqlite_row_id(value)?, true),
         };
-        if explicit_row_id && working.row_by_id(row_id).map_err(into_rusqlite_error)?.is_some() {
+        if explicit_row_id && working.base.row_by_id(row_id).map_err(into_rusqlite_error)?.is_some() {
             return Err(rusqlite::Error::ModuleError(format!("duplicate rowid {row_id}")));
         }
         let key = schema.key_from_row(&(row_id, record.clone())).map_err(into_rusqlite_error)?;
-        if working.row_by_key(&key).map_err(into_rusqlite_error)?.is_some() {
+        if working.base.row_by_key(&key).map_err(into_rusqlite_error)?.is_some() {
             return Err(rusqlite::Error::ModuleError("duplicate key".into()));
         }
         let change = Change::Insert { key, row_id, record };
@@ -288,13 +305,15 @@ impl UpdateVTab<'_> for BeechTable {
         let old_key = match state.row_keys.get_mut().remove(old_row_id).map_err(into_rusqlite_error)? {
             Some(key) => key,
             None => {
-                let row = working.row_by_id(old_row_id).map_err(into_rusqlite_error)?.ok_or_else(|| {
-                    rusqlite::Error::ModuleError(format!("no row with rowid {old_row_id}"))
-                })?;
+                let row =
+                    working.base.row_by_id(old_row_id).map_err(into_rusqlite_error)?.ok_or_else(|| {
+                        rusqlite::Error::ModuleError(format!("no row with rowid {old_row_id}"))
+                    })?;
                 schema.key_from_row(&row).map_err(into_rusqlite_error)?
             }
         };
-        if old_row_id != new_row_id && working.row_by_id(new_row_id).map_err(into_rusqlite_error)?.is_some()
+        if old_row_id != new_row_id
+            && working.base.row_by_id(new_row_id).map_err(into_rusqlite_error)?.is_some()
         {
             return Err(rusqlite::Error::ModuleError(format!(
                 "duplicate rowid {new_row_id}"
@@ -302,7 +321,7 @@ impl UpdateVTab<'_> for BeechTable {
         }
         let new_key = schema.key_from_row(&(new_row_id, record.clone())).map_err(into_rusqlite_error)?;
         if old_key.compare_key(&new_key).map_err(into_rusqlite_error)?.is_ne()
-            && working.row_by_key(&new_key).map_err(into_rusqlite_error)?.is_some()
+            && working.base.row_by_key(&new_key).map_err(into_rusqlite_error)?.is_some()
         {
             return Err(rusqlite::Error::ModuleError("duplicate key".into()));
         }
@@ -335,15 +354,10 @@ impl TransactionVTab<'_> for BeechTable {
     }
 
     fn sync(&mut self) -> Result<()> {
-        let Some(mut state) = self.write.take() else {
+        let Some(state) = self.write.as_mut() else {
             return Ok(());
         };
-        if !state.dirty {
-            self.write = Some(state);
-            return Ok(());
-        }
-        if state.pending_commit.is_some() {
-            self.write = Some(state);
+        if !state.dirty || state.pending_commit.is_some() {
             return Ok(());
         }
         let mut writer =
@@ -384,8 +398,8 @@ impl TransactionVTab<'_> for BeechTable {
             table,
             root_id: publication.root_id,
             table_id: publication.table_id,
+            transaction_id: publication.transaction_id,
         });
-        self.write = Some(state);
         Ok(())
     }
 
@@ -401,8 +415,7 @@ impl TransactionVTab<'_> for BeechTable {
         self.table_id = pending.table_id;
         self.root_id = pending.root_id;
         self.tables.insert(self.table_name.clone(), pending.table_id);
-        self.transaction_id =
-            self.repository.get_root(&pending.root_id).map_err(into_rusqlite_error)?.transaction_id();
+        self.transaction_id = pending.transaction_id;
         Ok(())
     }
 
@@ -416,13 +429,22 @@ impl TransactionVTab<'_> for BeechTable {
     }
 }
 
-fn order_by_matches_key(info: &IndexInfo, table: &Table) -> bool {
+fn order_by_matches_key(info: &IndexInfo, table: &Table, keys: &[usize], fixed: usize) -> bool {
+    let Some(order) = info.order_bys().next() else {
+        return true;
+    };
+    let Some(start) = keys.iter().position(|&key| usize::try_from(order.column()).ok() == Some(key)) else {
+        return false;
+    };
+    if start > fixed {
+        return false;
+    }
     info.order_bys().enumerate().all(|(part, order)| {
         let Ok(column) = usize::try_from(order.column()) else {
             return false;
         };
         !order.is_order_by_desc()
-            && table.schema().key_columns().get(part) == Some(&column)
+            && keys.get(start + part) == Some(&column)
             // Floats may contain NaNs (SQLite exposes these as NULL), while
             // decimal/unsigned values are exposed as text. Let SQLite sort them.
             && matches!(table.schema().fields()[column].data_type(),
@@ -548,12 +570,35 @@ struct BeechCursor<'vtab> {
     projection: Vec<usize>,
     transaction_scan: Option<WorkingScan>,
     transaction_row: Option<Row>,
+    index_keys: Option<RowCursor<'vtab>>,
+    index_name: Option<String>,
+    primary_key_slots: Vec<usize>,
 }
 
 impl BeechCursor<'_> {
     fn load_batch(&mut self) -> Result<()> {
         self.row = 0;
         self.batch = None;
+        if let Some(keys) = &mut self.index_keys {
+            if let Some(entry) = keys.next() {
+                let (_, key) = entry.map_err(into_rusqlite_error)?;
+                let mut lookup = ScanRequest::all(&self.vtab.table);
+                lookup.range = KeyRange::prefix(key);
+                lookup.projection.clone_from(&self.projection);
+                lookup.include_row_id = true;
+                self.batch = Scan::new(self.vtab.repository.as_ref(), &self.vtab.table, lookup)
+                    .map_err(into_rusqlite_error)?
+                    .next()
+                    .transpose()
+                    .map_err(into_rusqlite_error)?;
+                if self.batch.is_none() {
+                    return Err(rusqlite::Error::ModuleError(
+                        "index refers to a missing base row".into(),
+                    ));
+                }
+            }
+            return Ok(());
+        }
         if let Some(scan) = &mut self.scan {
             for batch in scan {
                 let batch = batch.map_err(into_rusqlite_error)?;
@@ -579,12 +624,24 @@ impl BeechCursor<'_> {
             .write
             .as_ref()
             .ok_or_else(|| rusqlite::Error::ModuleError("transaction ended during scan".into()))?;
-        self.transaction_row = write
+        let mut working = write
             .working
             .try_borrow_mut()
-            .map_err(|_| rusqlite::Error::ModuleError("working table is already borrowed".into()))?
-            .next_row(scan)
+            .map_err(|_| rusqlite::Error::ModuleError("working table is already borrowed".into()))?;
+        self.transaction_row = working
+            .tree(self.index_name.as_deref())
+            .and_then(|tree| tree.next_row(scan))
             .map_err(into_rusqlite_error)?;
+        if self.index_name.is_some()
+            && let Some(entry) = &self.transaction_row
+        {
+            let key: Vec<_> = self.primary_key_slots.iter().map(|&col| entry.1[col].clone()).collect();
+            self.transaction_row = Some(
+                working.base.row_by_key(&key).map_err(into_rusqlite_error)?.ok_or_else(|| {
+                    rusqlite::Error::ModuleError("index refers to a missing base row".into())
+                })?,
+            );
+        }
         Ok(())
     }
 }
@@ -592,15 +649,42 @@ impl BeechCursor<'_> {
 // SAFETY: repr(C), with the required base first. SQLite closes cursors before
 // disconnecting their vtab, so the borrowed repository outlives each scan.
 unsafe impl VTabCursor for BeechCursor<'_> {
-    fn filter(&mut self, _idx_num: c_int, idx_str: Option<&str>, args: &Filters<'_>) -> Result<()> {
+    fn filter(&mut self, idx_num: c_int, idx_str: Option<&str>, args: &Filters<'_>) -> Result<()> {
         self.scan = None;
         self.batch = None;
         self.transaction_scan = None;
         self.transaction_row = None;
+        self.index_keys = None;
+        self.index_name = None;
         self.row = 0;
         let text = idx_str.ok_or_else(|| rusqlite::Error::ModuleError("missing access plan".into()))?;
-        let plan = AccessPlan::decode(&from_hex(text).map_err(into_rusqlite_error)?)
+        let encoded = text.split_once(' ').map_or(text, |(hex, _)| hex);
+        let mut plan = AccessPlan::decode(&from_hex(encoded).map_err(into_rusqlite_error)?)
             .map_err(into_rusqlite_error)?;
+        self.projection.clone_from(&plan.projection);
+        let index_table;
+        let table = if idx_num == 0 {
+            self.vtab.table.as_ref()
+        } else {
+            let (name, index) = self
+                .vtab
+                .table
+                .indexes()
+                .iter()
+                .nth(idx_num as usize - 1)
+                .ok_or_else(|| rusqlite::Error::ModuleError("unknown index in access plan".into()))?;
+            let schema = self.vtab.table.schema();
+            let (layout, _) = schema.index_layout(index.columns()).map_err(into_rusqlite_error)?;
+            self.primary_key_slots = schema
+                .key_columns()
+                .iter()
+                .map(|key| layout.iter().position(|c| c == key).expect("index contains the primary key"))
+                .collect();
+            plan.projection.clone_from(&self.primary_key_slots);
+            self.index_name = Some(name.clone());
+            index_table = self.vtab.table.index_table(name).map_err(into_rusqlite_error)?;
+            &index_table
+        };
         if args.len() != plan.search.len() {
             return Err(rusqlite::Error::ModuleError(
                 "plan argument count mismatch".into(),
@@ -611,30 +695,32 @@ unsafe impl VTabCursor for BeechCursor<'_> {
             .iter()
             .zip(args.iter())
             .map(|(slot, value)| {
-                self.vtab
-                    .table
+                table
                     .schema()
                     .fields()
                     .get(slot.column as usize)
                     .and_then(|field| search_value(field.data_type(), value))
             })
             .collect::<Vec<_>>();
-        let request =
-            plan.bind(self.vtab.table_id, &self.vtab.table, &values).map_err(into_rusqlite_error)?;
-        self.projection.clone_from(&request.projection);
+        let request = plan.bind(self.vtab.plan_table_id, table, &values).map_err(into_rusqlite_error)?;
         if let Some(write) = &self.vtab.write {
             let scan = write
                 .working
-                .try_borrow()
+                .try_borrow_mut()
                 .map_err(|_| rusqlite::Error::ModuleError("working table is already borrowed".into()))?
-                .scan();
+                .tree(self.index_name.as_deref())
+                .and_then(|tree| tree.scan_range(predicate_range(table.schema(), &request.predicates)))
+                .map_err(into_rusqlite_error)?;
             self.transaction_scan = Some(scan);
             return self.next_transaction_row();
         }
-        self.scan = Some(
-            Scan::new(self.vtab.repository.as_ref(), &self.vtab.table, request)
-                .map_err(into_rusqlite_error)?,
-        );
+        let source = self.vtab.repository.as_ref();
+        if self.index_name.is_some() {
+            self.index_keys =
+                Some(RowCursor::with_request(source, table, request).map_err(into_rusqlite_error)?);
+        } else {
+            self.scan = Some(Scan::new(source, table, request).map_err(into_rusqlite_error)?);
+        }
         self.load_batch()
     }
 

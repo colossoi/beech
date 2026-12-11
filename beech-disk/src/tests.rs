@@ -45,7 +45,7 @@ fn external_sort_merges_many_runs_with_small_fan_in() {
     }
 }
 #[test]
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn publication_is_complete_and_never_clobbers_immutable_files() {
     let workspace = Workspace::new().unwrap();
     let path = workspace.path().join("object");
@@ -266,7 +266,7 @@ fn directory_sync_propagates_io_errors() {
 }
 
 #[test]
-#[cfg(not(unix))]
+#[cfg(not(any(unix, windows)))]
 fn unsupported_directory_sync_prevents_publication() {
     let workspace = Workspace::new().unwrap();
     assert_eq!(
@@ -343,7 +343,7 @@ fn batch_install_preserves_objects_and_reuses_existing_files() {
     assert_eq!(fs::read(destination.path().join("two")).unwrap(), b"second");
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 #[test]
 fn batch_install_rejects_a_directory_at_an_object_path() {
     let destination = Workspace::new().unwrap();

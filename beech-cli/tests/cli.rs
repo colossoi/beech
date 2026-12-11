@@ -52,6 +52,158 @@ fn sqlite(dir: &Path, table: &str) -> rusqlite::Connection {
     .unwrap();
     conn
 }
+
+#[test]
+fn native_index_transaction_and_reopen() {
+    let dir = beech_disk::Workspace::new().unwrap();
+    let path = dir.path();
+    let repo = path.to_str().unwrap();
+    success(&[
+        "create-table",
+        "-o",
+        repo,
+        "-t",
+        "events",
+        "--column",
+        "source:Utf8",
+        "--column",
+        "seq:Int64",
+        "--column",
+        "tenant:Utf8",
+        "--column",
+        "kind:Utf8",
+        "--column",
+        "occurred_at:Int64",
+        "--column",
+        "message:Utf8",
+        "--key-columns",
+        "source,seq",
+    ]);
+    success(&[
+        "create-index",
+        "-o",
+        repo,
+        "-t",
+        "events",
+        "--index-name",
+        "by_tenant_kind_time",
+        "--key-columns",
+        "tenant,kind,occurred_at",
+    ]);
+    let root = || fs::read(path.join("root")).unwrap();
+    let empty = root();
+    let db = path.join("client.sqlite");
+    let open = || {
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        beech_sqlite3::create_beech_module(&conn).unwrap();
+        conn
+    };
+    let conn = open();
+    conn.execute_batch(&format!(
+        "CREATE VIRTUAL TABLE e USING beech('{}','events')",
+        repo.replace('\'', "''")
+    ))
+    .unwrap();
+    let query = "SELECT message FROM e WHERE tenant=? AND kind=? AND occurred_at>=? AND occurred_at<? ORDER BY occurred_at";
+    let messages = |conn: &rusqlite::Connection, low: i64, high: i64| {
+        let mut rows = conn
+            .prepare(query)
+            .unwrap()
+            .query_map(rusqlite::params!["0007", "event", low, high], |r| {
+                r.get::<_, String>(0)
+            })
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap();
+        rows.sort(); // SQL leaves the order of equal timestamps unspecified.
+        rows
+    };
+    {
+        let mut insert = conn.prepare("INSERT INTO e VALUES(?,?,?,?,?,?)").unwrap();
+        let mut exists = conn.prepare("SELECT EXISTS(SELECT 1 FROM e WHERE source=? AND seq=?)").unwrap();
+        conn.execute_batch("BEGIN").unwrap();
+        for (seq, message) in [(2, "second"), (1, "first"), (1, "duplicate")] {
+            if !exists.query_row(("feed", seq), |r| r.get::<_, bool>(0)).unwrap() {
+                insert.execute(rusqlite::params!["feed", seq, "0007", "event", 10, message]).unwrap();
+            }
+        }
+        assert_eq!(messages(&conn, 10, 11), ["first", "second"]);
+        assert_eq!(root(), empty);
+        conn.execute_batch("COMMIT").unwrap();
+        let committed = root();
+        assert_ne!(committed, empty);
+        conn.execute_batch("BEGIN").unwrap();
+        assert!(exists.query_row(("feed", 1), |r| r.get::<_, bool>(0)).unwrap());
+        insert.execute(rusqlite::params!["feed", 3, "0007", "event", 10, "third"]).unwrap();
+        assert_eq!(messages(&conn, 10, 11), ["first", "second", "third"]);
+        conn.execute_batch("ROLLBACK").unwrap();
+        assert_eq!(root(), committed);
+    }
+    drop(conn);
+    let conn = open();
+    assert_eq!(messages(&conn, 10, 11), ["first", "second"]);
+    assert!(messages(&conn, 9, 10).is_empty());
+    assert!(messages(&conn, 11, 12).is_empty());
+    let details = conn
+        .prepare(&format!("EXPLAIN QUERY PLAN {query}"))
+        .unwrap()
+        .query_map(rusqlite::params!["0007", "event", 10, 11], |r| {
+            r.get::<_, String>(3)
+        })
+        .unwrap()
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .unwrap();
+    assert!(
+        details.iter().any(|line| line.contains("by_tenant_kind_time")),
+        "{details:?}"
+    );
+    assert!(
+        !details.iter().any(|line| line.contains("TEMP B-TREE")),
+        "{details:?}"
+    );
+}
+
+#[test]
+fn build_index_on_existing_rows_and_maintain_it_across_edits() {
+    let dir = beech_disk::Workspace::new().unwrap();
+    let path = dir.path();
+    load_ok(path, "t", "a,b,v\n1,3,old\n2,3,other\n0,8,early\n", "replace");
+    success(&[
+        "create-index",
+        "-o",
+        path.to_str().unwrap(),
+        "-t",
+        "t",
+        "--index-name",
+        "by_b",
+        "--key-columns",
+        "b,a",
+    ]);
+    let conn = sqlite(path, "t");
+    let ordered = conn
+        .prepare("SELECT a FROM data WHERE b IN (3,8) ORDER BY a")
+        .unwrap()
+        .query_map([], |r| r.get::<_, i64>(0))
+        .unwrap()
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .unwrap();
+    assert_eq!(ordered, [0, 1, 2]);
+    conn.execute_batch(
+        "BEGIN; UPDATE data SET a=4,b=7,v='moved' WHERE b=3 AND a=1;
+        DELETE FROM data WHERE b=3; COMMIT;",
+    )
+    .unwrap();
+    drop(conn);
+    let conn = sqlite(path, "t");
+    assert_eq!(
+        conn.query_row("SELECT v FROM data WHERE b=7", [], |r| r.get::<_, String>(0)).unwrap(),
+        "moved"
+    );
+    assert_eq!(
+        conn.query_row("SELECT count(*) FROM data WHERE b=3", [], |r| r.get::<_, i64>(0)).unwrap(),
+        0
+    );
+}
 #[test]
 fn csv_replace_insert_info_inspect_and_sqlite_round_trip() {
     let dir = beech_disk::Workspace::new().unwrap();

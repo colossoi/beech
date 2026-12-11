@@ -14,7 +14,7 @@ pub struct CandidateConstraint {
 }
 
 /// Return indexes into `candidates`, in key order: equalities followed by at most
-/// one range. Keeping candidate identity lets each adapter map its own arguments.
+/// one bounded column. Keeping candidate identity lets each adapter map its own arguments.
 pub fn select_key_prefix(schema: &TableSchema, candidates: &[CandidateConstraint]) -> Vec<usize> {
     let mut by_part = vec![vec![]; schema.key_columns().len()];
     for (index, c) in candidates.iter().enumerate() {
@@ -30,13 +30,17 @@ pub fn select_key_prefix(schema: &TableSchema, candidates: &[CandidateConstraint
     }
     let mut selected = vec![];
     for indexes in by_part {
-        let chosen =
-            indexes.iter().find(|&&i| candidates[i].op == ConstraintOp::Eq).or_else(|| indexes.first());
-        let Some(&index) = chosen else { break };
-        selected.push(index);
-        if candidates[index].op != ConstraintOp::Eq {
-            break;
+        if let Some(&i) = indexes.iter().find(|&&i| candidates[i].op == ConstraintOp::Eq) {
+            selected.push(i);
+            continue;
         }
+        selected.extend(
+            indexes.iter().find(|&&i| matches!(candidates[i].op, ConstraintOp::Gt | ConstraintOp::Ge)),
+        );
+        selected.extend(
+            indexes.iter().find(|&&i| matches!(candidates[i].op, ConstraintOp::Lt | ConstraintOp::Le)),
+        );
+        break;
     }
     selected
 }

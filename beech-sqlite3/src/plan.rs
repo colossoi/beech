@@ -29,6 +29,38 @@ pub(super) struct SearchSlot {
     pub(super) argv_index: i32,
 }
 impl AccessPlan {
+    pub(super) fn best<'a>(
+        table_id: Id,
+        table: &'a Table,
+        candidates: &[CandidateConstraint],
+    ) -> Result<(Self, Vec<usize>, Option<(usize, &'a str)>)> {
+        let (mut plan, mut selected) = Self::select(table_id, table, candidates)?;
+        let mut chosen_index = None;
+        let score = |p: &Self| {
+            let eq = p.search.iter().take_while(|s| s.op == ConstraintOp::Eq).count();
+            (eq, p.search.len() - eq)
+        };
+        // A complete primary-key lookup already identifies at most one base row.
+        if score(&plan).0 < table.schema().key_columns().len() {
+            for (ordinal, (index_name, index)) in table.indexes().iter().enumerate() {
+                let (layout, _) = table.schema().index_layout(index.columns())?;
+                let mapped: Vec<_> = candidates
+                    .iter()
+                    .map(|c| CandidateConstraint {
+                        column: layout.iter().position(|&column| column == c.column).unwrap_or(usize::MAX),
+                        op: c.op,
+                    })
+                    .collect();
+                let (candidate, slots) = Self::select(table_id, &table.index_table(index_name)?, &mapped)?;
+                if score(&candidate) > score(&plan) {
+                    (plan, selected, chosen_index) =
+                        (candidate, slots, Some((ordinal, index_name.as_str())));
+                }
+            }
+        }
+        plan.projection = (0..table.schema().fields().len()).collect();
+        Ok((plan, selected, chosen_index))
+    }
     pub(super) fn select(
         table_id: Id,
         table: &Table,
@@ -47,7 +79,14 @@ impl AccessPlan {
                         .map_err(|_| BeechError::Query("plan index exceeds i32 representation".into()))
                 };
                 Ok(SearchSlot {
-                    key_part: checked(part)?,
+                    key_part: checked(
+                        table
+                            .schema()
+                            .key_columns()
+                            .iter()
+                            .position(|&col| col == c.column)
+                            .expect("selected a key column"),
+                    )?,
                     column: checked(c.column)?,
                     op: c.op,
                     argv_index: checked(part + 1)?,
@@ -73,7 +112,17 @@ impl AccessPlan {
             return Err(BeechError::Query("invalid plan estimate".into()));
         }
         for (i, s) in self.search.iter().enumerate() {
-            if usize::try_from(s.key_part).ok() != Some(i)
+            let valid_part = if i == 0 {
+                s.key_part == 0
+            } else {
+                let prev = &self.search[i - 1];
+                (prev.op == ConstraintOp::Eq && prev.key_part.checked_add(1) == Some(s.key_part))
+                    || (matches!(prev.op, ConstraintOp::Gt | ConstraintOp::Ge)
+                        && matches!(s.op, ConstraintOp::Lt | ConstraintOp::Le)
+                        && prev.key_part == s.key_part
+                        && prev.column == s.column)
+            };
+            if !valid_part
                 || s.column < 0
                 || usize::try_from(s.argv_index).ok() != Some(i + 1)
                 || !matches!(
@@ -84,14 +133,13 @@ impl AccessPlan {
                         | ConstraintOp::Gt
                         | ConstraintOp::Ge
                 )
-                || (i + 1 < self.search.len() && s.op != ConstraintOp::Eq)
             {
                 return Err(BeechError::Query("invalid search slots".into()));
             }
         }
         Ok(())
     }
-    /// Bind arguments using the ID and table loaded from the same catalog entry.
+    /// Bind against the connected table layout and the tree chosen for this scan.
     pub(super) fn bind(&self, table_id: Id, table: &Table, args: &[Option<Scalar>]) -> Result<ScanRequest> {
         self.validate()?;
         if self.table_id != table_id || args.len() != self.search.len() {

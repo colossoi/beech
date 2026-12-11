@@ -49,14 +49,10 @@ I/O buffers are additional. Memory therefore depends on the budget, fan-in, and
 largest record, rather than the total input size. The memory-accounting function must
 include owned allocations.
 
-Publication requires hard-link and atomic-replacement support on the destination
-filesystem; staging must be on the same filesystem. Files are synced before
+Publication requires staging on the destination filesystem. Files are synced before
 publication. On Unix, temporary-name removal precedes the directory sync.
-Directory sync is currently implemented only on Unix. Other platforms return
-`Unsupported`; atomic write and replacement reject publication before writing
-when directory sync is unsupported. The Windows replacement primitive uses
-`MOVEFILE_WRITE_THROUGH` and `MOVEFILE_REPLACE_EXISTING`, but publication remains
-unavailable until directory-sync support is implemented.
+On Windows, each flushed object is installed with a write-through rename using
+`MoveFileExW`. Only the final root-pointer move enables `MOVEFILE_REPLACE_EXISTING`.
 An error syncing a directory after pointer
 replacement is an ambiguous commit; inspect the pointer to determine its state.
 Scratch spools are not a crash-recovery log and are not synced per record.
@@ -64,9 +60,9 @@ Scratch spools are not a crash-recovery log and are not synced per record.
 Run `cargo test -p beech-disk --locked`.
 
 `install_files` publishes a directory of staged immutable objects. On macOS it
-uses plain `fsync` per object and one full directory sync to flush the batch;
-It uses exclusive rename to move staged files into place on macOS; other
-platforms keep hard links and per-file durability syncs. Publish the root only after
+uses plain `fsync` per object and one full directory sync to flush the batch.
+macOS and Windows use exclusive moves for staged files. Other Unix platforms
+use hard links and per-file durability syncs. Publish the root only after
 this function succeeds. Existing regular destination files are trusted by name.
 
 `PageStore` stores encoded mutable scratch pages in a disposable, single-process

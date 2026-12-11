@@ -39,7 +39,7 @@ impl FileWriter {
     ) -> io::Result<Self> {
         let directory = directory.as_ref().to_path_buf();
         fs::create_dir_all(&directory)?;
-        #[cfg(not(unix))]
+        #[cfg(not(any(unix, windows)))]
         beech_disk::sync_directory(&directory)?;
         let lock = beech_disk::lock(&directory.join(".beech-write.lock"))?;
         let staging = Workspace::in_directory(&directory)?;

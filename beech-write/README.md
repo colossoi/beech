@@ -119,7 +119,7 @@ contents, installs files without overwriting existing objects,
 and atomically replaces the text `root` pointer last. On macOS, object contents
 use plain `fsync`, followed by one full flush of the destination directory for
 the batch, with exclusive rename moving the files into their final locations.
-Other platforms use hard links. Root-pointer publication retains its separate
+Windows uses write-through renames and other Unix platforms use hard links. Root-pointer publication retains its separate
 durability syncs. Existing objects are reused
 by ID using metadata checks, without reading or comparing their contents. The
 writer trusts codec-produced IDs; integrity verification belongs to the reader
@@ -131,8 +131,9 @@ Abort/drop discards staged files. It never deletes previously published objects.
 A failed commit may leave unreferenced immutable objects; garbage collection is
 not implemented. If a directory sync fails after root replacement, publication
 may already have occurred: reopen `root` to resolve the outcome. Atomic rename
-and file locks require filesystem support. On non-Unix platforms, writer
-creation returns `Unsupported` because directory sync is not implemented. Writers that bypass the lock are outside this coordination
+and file locks require filesystem support. On Windows, a write-through rename
+installs each flushed object before the writer replaces the root pointer with
+another write-through rename. Writers that bypass the lock are outside this coordination
 protocol.
 
 Run `cargo test -p beech-write -p beech-test-fixtures --locked` for writer,

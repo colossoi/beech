@@ -120,7 +120,8 @@ impl KeyRange {
             upper: Bound::Included(key),
         }
     }
-    fn validate(&self, schema: &TableSchema) -> Result<()> {
+    /// Validate both bounds, including partial composite keys.
+    pub fn validate(&self, schema: &TableSchema) -> Result<()> {
         for bound in [&self.lower, &self.upper] {
             if let Bound::Included(k) | Bound::Excluded(k) = bound {
                 schema.validate_key(k, true)?;
@@ -141,13 +142,27 @@ impl KeyRange {
         };
         Ok(lower && upper)
     }
-    fn intersects(&self, max: &Key, lower_exclusive: Option<&Key>) -> Result<bool> {
-        let after_lower = match &self.lower {
-            Bound::Unbounded => true,
-            Bound::Included(k) => prefix_cmp(max, k)? != Ordering::Less,
-            Bound::Excluded(k) => prefix_cmp(max, k)? == Ordering::Greater,
+    fn before_lower(&self, key: &Key) -> Result<bool> {
+        Ok(match &self.lower {
+            Bound::Unbounded => false,
+            Bound::Included(k) => prefix_cmp(key, k)?.is_lt(),
+            Bound::Excluded(k) => !prefix_cmp(key, k)?.is_gt(),
+        })
+    }
+    /// Compare a row key to this range. Equal means the key is within both bounds.
+    pub fn compare_key(&self, key: &Key) -> Result<Ordering> {
+        if self.before_lower(key)? {
+            return Ok(Ordering::Less);
+        }
+        let past = match &self.upper {
+            Bound::Unbounded => false,
+            Bound::Included(k) => prefix_cmp(key, k)?.is_gt(),
+            Bound::Excluded(k) => !prefix_cmp(key, k)?.is_lt(),
         };
-        if !after_lower {
+        Ok(if past { Ordering::Greater } else { Ordering::Equal })
+    }
+    fn intersects(&self, max: &Key, lower_exclusive: Option<&Key>) -> Result<bool> {
+        if self.before_lower(max)? {
             return Ok(false);
         }
         if let Some(low) = lower_exclusive {
@@ -234,7 +249,8 @@ pub struct Scan<'a> {
     finished: bool,
     metrics: ScanMetrics,
 }
-fn predicate_range(schema: &TableSchema, predicates: &[Predicate]) -> KeyRange {
+/// Contiguous key range implied by equalities and the following range predicates.
+pub fn predicate_range(schema: &TableSchema, predicates: &[Predicate]) -> KeyRange {
     let mut prefix = vec![];
     for &col in schema.key_columns() {
         if matches!(

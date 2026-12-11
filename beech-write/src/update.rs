@@ -9,13 +9,14 @@ use beech_core::{
         self,
         thrift::{decode_key, encode_key},
     },
-    query::RowCursor,
+    query::{KeyRange, RowCursor},
     BeechError, Id, InternalNode, Key, KeyOrdering, NodeRef, NodeSource, Result, Row, Scalar, Table,
 };
 use beech_disk::{ExternalSort, PageStore, SortLimits, Spool, Workspace};
 use std::{
     cmp::Ordering,
     io::{self, BufRead, Write},
+    ops::Bound,
     sync::Arc,
 };
 
@@ -300,6 +301,7 @@ pub struct WorkingScan {
     last_key: Option<Key>,
     revision: u64,
     exhausted: bool,
+    range: KeyRange,
 }
 
 impl WorkingTable {
@@ -374,7 +376,21 @@ impl WorkingTable {
             last_key: None,
             revision: self.revision,
             exhausted: false,
+            range: KeyRange::default(),
         }
+    }
+
+    /// Seek to the first leaf that can contain the lower bound.
+    pub fn scan_range(&mut self, range: KeyRange) -> Result<WorkingScan> {
+        range.validate(self.table().schema())?;
+        let mut scan = self.scan();
+        if let Some(root) = &self.root {
+            if let Bound::Included(key) | Bound::Excluded(key) = &range.lower {
+                scan.pending = self.tree.cursor(root, key)?.remaining();
+            }
+        }
+        scan.range = range;
+        Ok(scan)
     }
 
     pub fn next_row(&mut self, scan: &mut WorkingScan) -> Result<Option<Row>> {
@@ -386,11 +402,7 @@ impl WorkingTable {
             scan.rows = Vec::new().into_iter();
             if let Some(root) = &self.root {
                 if let Some(key) = &scan.last_key {
-                    let cursor = self.tree.cursor(root, key)?;
-                    for frame in cursor.ancestors {
-                        scan.pending.extend(frame.children[frame.index + 1..].iter().rev().cloned());
-                    }
-                    scan.pending.push(cursor.reference);
+                    scan.pending = self.tree.cursor(root, key)?.remaining();
                 } else {
                     scan.pending.push(root.clone());
                 }
@@ -400,6 +412,14 @@ impl WorkingTable {
         loop {
             if let Some(row) = scan.rows.next() {
                 let key = self.tree.table.schema().key_from_row(&row)?;
+                match scan.range.compare_key(&key)? {
+                    Ordering::Less => continue,
+                    Ordering::Greater => {
+                        scan.exhausted = true;
+                        return Ok(None);
+                    }
+                    Ordering::Equal => (),
+                }
                 if let Some(previous) = &scan.last_key {
                     if key.compare_key(previous)? != Ordering::Greater {
                         continue;
@@ -433,15 +453,10 @@ impl WorkingTable {
     }
 
     pub fn row_by_key(&mut self, key: &[Scalar]) -> Result<Option<Row>> {
-        let mut scan = self.scan();
-        while let Some(row) = self.next_row(&mut scan)? {
-            match self.tree.table.schema().key_from_row(&row)?.compare_key(&key.to_vec())? {
-                Ordering::Equal => return Ok(Some(row)),
-                Ordering::Greater => return Ok(None),
-                Ordering::Less => (),
-            }
-        }
-        Ok(None)
+        let key = key.to_vec();
+        self.table().schema().validate_key(&key, false)?;
+        let mut scan = self.scan_range(KeyRange::prefix(key))?;
+        self.next_row(&mut scan)
     }
 
     pub fn finish(&mut self, sink: &mut impl ObjectSink) -> Result<Table> {
@@ -535,6 +550,15 @@ struct LevelCursor {
     ancestors: Vec<CursorFrame>,
 }
 impl LevelCursor {
+    fn remaining(self) -> Vec<Reference> {
+        let mut pending = Vec::new();
+        for frame in self.ancestors {
+            pending.extend(frame.children[frame.index + 1..].iter().rev().cloned());
+        }
+        pending.push(self.reference);
+        pending
+    }
+
     fn parent(&self) -> Option<Self> {
         let mut ancestors = self.ancestors.clone();
         let frame = ancestors.pop()?;

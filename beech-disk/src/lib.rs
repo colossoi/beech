@@ -77,45 +77,52 @@ impl Workspace {
     }
 }
 
-/// Write and sync a temporary file, then atomically install it with a hard link.
+/// Write and sync a temporary file, then atomically install it without replacement.
 /// Returns AlreadyExists without touching the destination. Both names are on
 /// the same filesystem. The temporary name is removed before the directory sync.
-/// Platforms without directory-sync support fail before writing.
+/// Windows uses a write-through rename in place of syncing the directory.
 /// Cleanup or sync errors after linking can mean the destination was installed;
 /// inspect it before retrying. Failed publication retains automatic cleanup.
 pub fn atomic_write(path: &Path, write: impl FnOnce(&mut File) -> io::Result<()>) -> io::Result<()> {
     let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
-    #[cfg(not(unix))]
+    #[cfg(not(any(unix, windows)))]
     sync_directory(parent)?;
     let mut file = NamedTempFile::new_in(parent)?;
     write(file.as_file_mut())?;
     sync_for_publication(file.as_file(), file.path())?;
-    fs::hard_link(file.path(), path)?;
-    let cleanup = file.close();
-    sync_directory(parent)?;
-    cleanup
+    #[cfg(windows)]
+    return move_windows(file.path(), path, false);
+    #[cfg(not(windows))]
+    {
+        fs::hard_link(file.path(), path)?;
+        let cleanup = file.close();
+        sync_directory(parent)?;
+        cleanup
+    }
 }
 
 /// Sync a staged file’s contents, then install it without replacing an existing destination.
-/// Both paths must be on the same filesystem; sync the destination directory
-/// after installing a batch and before publishing its pointer.
+/// Both paths must be on the same filesystem. Windows moves the staged file
+/// with write-through. On Unix, sync the directory before publishing its pointer.
 pub fn install_file(staged: &Path, destination: &Path) -> io::Result<()> {
     #[cfg(unix)]
     let file = File::open(staged)?;
     #[cfg(not(unix))]
     let file = fs::OpenOptions::new().read(true).write(true).open(staged)?;
     sync_for_publication(&file, staged)?;
+    #[cfg(windows)]
+    return move_windows(staged, destination, false);
+    #[cfg(not(windows))]
     fs::hard_link(staged, destination)
 }
 
-/// Install a directory of staged immutable objects, then durably sync the
-/// destination directory. Both directories must be on the same filesystem.
+/// Publish a batch of staged immutable objects on the same filesystem.
 /// Existing regular files are trusted to contain the same object. On failure,
 /// some objects may be installed; do not publish a root referencing this batch.
 ///
 /// On macOS, fsync each object to the device cache, then use one full sync of
 /// the destination directory to flush the batch to permanent storage. Objects
-/// are moved with exclusive rename on macOS; other platforms retain hard links
+/// are moved with exclusive rename on macOS and Windows; other platforms retain hard links
 /// and per-file durability sync. No object bytes are copied. Cross-filesystem
 /// publication fails; there is no copy fallback.
 pub fn install_files(staging: &Path, destination: &Path) -> io::Result<()> {
@@ -153,7 +160,10 @@ pub fn install_files(staging: &Path, destination: &Path) -> io::Result<()> {
     }
     // On macOS sync_all uses F_FULLFSYNC: persist directory entries and flush
     // all preceding object writes on this filesystem before publishing a root.
-    sync_directory(destination)
+    #[cfg(not(windows))]
+    return sync_directory(destination);
+    #[cfg(windows)]
+    Ok(())
 }
 
 #[cfg(target_os = "macos")]
@@ -171,20 +181,22 @@ fn rename_exclusive(from: &Path, to: &Path) -> io::Result<()> {
 }
 
 /// Atomically replace a pointer file after its referenced objects are installed.
-/// Platforms without directory-sync support fail before writing.
+/// Windows uses a write-through rename in place of syncing the directory.
 /// A sync error after replacement is an ambiguous commit: inspect the pointer.
 pub fn atomic_replace(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
-    #[cfg(not(unix))]
+    #[cfg(not(any(unix, windows)))]
     sync_directory(parent)?;
     let mut file = NamedTempFile::new_in(parent)?;
     file.write_all(bytes)?;
     sync_for_publication(file.as_file(), file.path())?;
     #[cfg(not(windows))]
-    file.persist(path).map_err(|e| e.error)?;
+    {
+        file.persist(path).map_err(|e| e.error)?;
+        sync_directory(parent)
+    }
     #[cfg(windows)]
-    replace_windows(file.path(), path)?;
-    sync_directory(parent)
+    move_windows(file.path(), path, true)
 }
 
 fn sync_for_publication(file: &File, path: &Path) -> io::Result<()> {
@@ -215,7 +227,7 @@ fn windows_path(path: &Path) -> io::Result<Vec<u16>> {
 }
 
 #[cfg(windows)]
-fn replace_windows(source: &Path, destination: &Path) -> io::Result<()> {
+fn move_windows(source: &Path, destination: &Path, replace: bool) -> io::Result<()> {
     use windows_sys::Win32::Storage::FileSystem::{
         MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW,
     };
@@ -226,7 +238,7 @@ fn replace_windows(source: &Path, destination: &Path) -> io::Result<()> {
         MoveFileExW(
             source.as_ptr(),
             destination.as_ptr(),
-            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+            MOVEFILE_WRITE_THROUGH | if replace { MOVEFILE_REPLACE_EXISTING } else { 0 },
         )
     };
     if result == 0 { Err(io::Error::last_os_error()) } else { Ok(()) }

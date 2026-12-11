@@ -2,7 +2,7 @@ use anyhow::{bail, Context};
 use beech_core::{
     query::RowCursor,
     storage::{FileStore, Repository, Snapshot},
-    Id, NodeRef, NodeSource,
+    DataType, Field, Id, NodeRef, NodeSource, Table, TableSchema,
 };
 use beech_write::{publish_table, BuildOptions, Change, FileWriter, SortLimits, Transaction, Writer};
 use clap::Parser;
@@ -35,6 +35,29 @@ struct Args {
 
 #[derive(Parser)]
 enum Commands {
+    /// Publish a new empty table with an explicit schema
+    CreateTable {
+        #[arg(short, long, default_value = "/tmp")]
+        output_dir: PathBuf,
+        #[arg(short, long, default_value = "table")]
+        table_name: String,
+        /// Column declaration, in table order (e.g. --column tenant:Utf8)
+        #[arg(long = "column", required = true, value_parser = parse_column)]
+        columns: Vec<Field>,
+        #[arg(short, long, default_value = "0")]
+        key_columns: KeyColumns,
+    },
+    /// Build and publish a named secondary index
+    CreateIndex {
+        #[arg(short, long, default_value = "/tmp")]
+        output_dir: PathBuf,
+        #[arg(short, long, default_value = "table")]
+        table_name: String,
+        #[arg(long)]
+        index_name: String,
+        #[arg(short, long)]
+        key_columns: KeyColumns,
+    },
     /// Load CSV data into prolly tree format
     LoadCsv {
         /// CSV file to read
@@ -88,6 +111,41 @@ enum Commands {
 fn main() -> anyhow::Result<()> {
     env_logger::init();
     match Args::parse().command {
+        Commands::CreateTable {
+            output_dir,
+            table_name,
+            columns,
+            key_columns,
+        } => {
+            let keys = key_columns.to_indices(&columns)?;
+            let table = Table::new(table_name, TableSchema::new(columns, keys)?, None, -1)?;
+            let writer = FileWriter::new(&output_dir)?;
+            let current = open_snapshot(&output_dir)?;
+            if current.as_ref().is_some_and(|s| s.transaction().tables().contains_key(table.name())) {
+                bail!("table {:?} already exists", table.name());
+            }
+            publish(writer, &table, current.as_ref())
+        }
+        Commands::CreateIndex {
+            output_dir,
+            table_name,
+            index_name,
+            key_columns,
+        } => {
+            let mut writer = FileWriter::new(&output_dir)?;
+            let snapshot = current_snapshot(&output_dir)?;
+            let table = snapshot.table(&table_name)?;
+            let fields: Vec<_> = table.schema().fields().iter().map(|f| f.as_ref().clone()).collect();
+            let indexed = beech_write::build_index(
+                &mut writer,
+                &snapshot,
+                &table,
+                index_name,
+                key_columns.to_indices(&fields)?,
+                BuildOptions::default(),
+            )?;
+            publish(writer, &indexed, Some(&snapshot))
+        }
         Commands::LoadCsv {
             csv_file,
             output_dir,
@@ -133,6 +191,10 @@ fn main() -> anyhow::Result<()> {
         }
     }
 }
+fn parse_column(spec: &str) -> anyhow::Result<Field> {
+    let (name, typ) = spec.split_once(':').context("expected NAME:TYPE")?;
+    Ok(Field::new(name.trim(), typ.trim().parse::<DataType>()?, true))
+}
 fn open_snapshot(directory: &Path) -> anyhow::Result<Option<Snapshot>> {
     let text = match std::fs::read_to_string(directory.join("root")) {
         Ok(text) => text,
@@ -158,12 +220,6 @@ fn load_csv(
     // Lock before reading root so a second writer cannot publish between read and commit.
     let mut writer = FileWriter::new(&directory)?;
     let current = open_snapshot(&directory)?;
-    let mut tables = Default::default();
-    let mut previous_id = None;
-    if let Some(snapshot) = &current {
-        tables = snapshot.transaction().tables().clone();
-        previous_id = Some(beech_core::codec::thrift::encode_transaction(snapshot.transaction())?.id());
-    }
     let table = match mode {
         LoadMode::Replace => {
             let fields = input.infer_fields();
@@ -199,7 +255,15 @@ fn load_csv(
             transaction.apply(&table, snapshot, &mut writer, options)?
         }
     };
-    let publication = publish_table(&mut writer, &table, tables, previous_id)?;
+    publish(writer, &table, current.as_ref())
+}
+fn publish(mut writer: FileWriter, table: &Table, current: Option<&Snapshot>) -> anyhow::Result<()> {
+    let tables = current.map(|s| s.transaction().tables().clone()).unwrap_or_default();
+    let previous_id = current
+        .map(|s| beech_core::codec::thrift::encode_transaction(s.transaction()))
+        .transpose()?
+        .map(|object| object.id());
+    let publication = publish_table(&mut writer, table, tables, previous_id)?;
     writer.commit()?;
     log::info!(
         "Published root {} for table {}",
